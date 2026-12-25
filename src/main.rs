@@ -88,6 +88,10 @@ fn main() -> ExitCode {
             eprintln!("błąd: {e}");
             ExitCode::FAILURE
         }
-        None => gui::run(args.first().cloned()),
+        // Z docka i wyszukiwarki: okno z pytaniem o odinstalowanie.
+        None => match args.as_slice() {
+            [command, id] if command == "uninstall" => gui::run(gui::Open::Uninstall(id.clone())),
+            _ => gui::run(args.first().cloned().map_or(gui::Open::List, gui::Open::File)),
+        },
     }
 }

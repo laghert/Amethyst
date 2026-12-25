@@ -19,7 +19,14 @@ struct Win {
     busy: std::cell::Cell<bool>,
 }
 
-pub fn run(file: Option<String>) -> ExitCode {
+pub enum Open {
+    List,
+    File(String),
+    /// Identyfikator wpisu z menu programów.
+    Uninstall(String),
+}
+
+pub fn run(open: Open) -> ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
     app.connect_startup(|_| theme::install());
     app.connect_activate(move |app| {
@@ -49,11 +56,17 @@ pub fn run(file: Option<String>) -> ExitCode {
             dialog.present(Some(&w.window));
             glib::Propagation::Stop
         });
-        match &file {
-            Some(f) => confirm(&win, f),
-            None => home(&win),
+        match &open {
+            Open::File(f) => confirm(&win, f),
+            _ => home(&win),
         }
         win.window.present();
+        if let Open::Uninstall(id) = &open {
+            match ops::installed(&Paths::current(), id) {
+                Some(rec) => ask_remove(&win, rec),
+                None => message(&win, "dialog-information-symbolic", "Nie można odinstalować", "Ten program nie został zainstalowany przez Amethyst ani Flatpak."),
+            }
+        }
     });
     if app.run_with_args::<String>(&[]) == glib::ExitCode::SUCCESS { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
@@ -328,23 +341,26 @@ fn app_row(win: &Rc<Win>, rec: Record) -> adw::ActionRow {
         .build();
     row.add_suffix(&remove);
     let win = win.clone();
-    remove.connect_clicked(move |_| {
-        let text = if windows { "Otworzy się Bottles: usuń tam program. Z tej listy zniknie od razu." } else { "Program zostanie usunięty. Jego pliki w katalogu domowym zostaną." };
-        let dialog = adw::AlertDialog::new(Some(&format!("Odinstalować {}?", rec.name)), Some(text));
-        dialog.add_responses(&[("no", "Anuluj"), ("yes", "Odinstaluj")]);
-        dialog.set_response_appearance("yes", adw::ResponseAppearance::Destructive);
-        let (w, rec) = (win.clone(), rec.clone());
-        dialog.connect_response(Some("yes"), move |_, _| {
-            let rec = rec.clone();
-            run_tasks(&w, ops::removal(&rec), move |_| {
-                let path = Paths::current().registry();
-                let mut reg = Registry::load(&path)?;
-                reg.take(&rec.id);
-                reg.save(&path)?;
-                Ok((format!("Usunięto: {}", rec.name), None))
-            });
-        });
-        dialog.present(Some(&win.window));
-    });
+    remove.connect_clicked(move |_| ask_remove(&win, rec.clone()));
     row
+}
+
+fn ask_remove(win: &Rc<Win>, rec: Record) {
+    let text = if rec.kind == Kind::Windows { "Otworzy się Bottles: usuń tam program. Z tej listy zniknie od razu." } else { "Program zostanie usunięty. Jego pliki w katalogu domowym zostaną." };
+    let dialog = adw::AlertDialog::new(Some(&format!("Odinstalować {}?", rec.name)), Some(text));
+    dialog.add_responses(&[("no", "Anuluj"), ("yes", "Odinstaluj")]);
+    dialog.set_response_appearance("yes", adw::ResponseAppearance::Destructive);
+    let w = win.clone();
+    dialog.connect_response(Some("yes"), move |_, _| {
+        let rec = rec.clone();
+        run_tasks(&w, ops::removal(&rec), move |_| {
+            let path = Paths::current().registry();
+            let mut reg = Registry::load(&path)?;
+            if reg.take(&rec.id).is_some() {
+                reg.save(&path)?;
+            }
+            Ok((format!("Usunięto: {}", rec.name), None))
+        });
+    });
+    dialog.present(Some(&win.window));
 }

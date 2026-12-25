@@ -453,6 +453,26 @@ pub fn record(paths: &Paths, done: &Install, output: &[String]) -> Result<Record
     Ok(rec)
 }
 
+/// Program stojący za wpisem w menu: z rejestru Amethyst albo Flatpak (także z LStore).
+pub fn installed(paths: &Paths, desktop_id: &str) -> Option<Record> {
+    let reg = Registry::load(&paths.registry()).ok()?;
+    if let Some(rec) = reg.apps.into_iter().find(|r| r.launcher().as_deref() == Some(desktop_id)) {
+        return Some(rec);
+    }
+    if desktop_id.contains('/') {
+        return None;
+    }
+    let exports = [paths.home.join(".local/share/flatpak"), PathBuf::from("/var/lib/flatpak")];
+    let text = exports.iter().find_map(|d| std::fs::read_to_string(d.join("exports/share/applications").join(desktop_id)).ok())?;
+    let value = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)).map(str::trim);
+    let id = value("X-Flatpak=")?;
+    if id.starts_with('-') || !id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        return None;
+    }
+    let name = value("Name=").unwrap_or(id).to_string();
+    Some(Record { id: format!("flatpak-{name}"), name, kind: Kind::Flatpak, package: id.into(), desktop_files: Vec::new(), bins: Vec::new() })
+}
+
 pub fn removal(rec: &Record) -> Vec<Task> {
     match rec.kind.container() {
         Some((name, _)) => {
@@ -469,7 +489,7 @@ pub fn removal(rec: &Record) -> Vec<Task> {
             vec![Task { title: format!("Usuwanie {}", rec.name), argv }]
         }
         None if rec.kind == Kind::Flatpak => {
-            vec![task(&format!("Usuwanie {}", rec.name), &["flatpak", "uninstall", "--user", "--noninteractive", &rec.package])]
+            vec![task(&format!("Usuwanie {}", rec.name), &["flatpak", "uninstall", "--noninteractive", &rec.package])]
         }
         // Programy Windows odinstalowuje się w samym Bottles.
         None => vec![task(
@@ -529,6 +549,18 @@ mod tests {
         let rec = record(&p, &i, &out).unwrap();
         assert_eq!(rec.commands(), "hello");
         assert!(removal(&rec)[0].argv.contains(&"/usr/games/hello".to_string()));
+        std::fs::remove_dir_all(p.home).unwrap();
+    }
+
+    #[test]
+    fn menu_entry_resolves_to_a_flatpak() {
+        let p = temp("menu");
+        let dir = p.home.join(".local/share/flatpak/exports/share/applications");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("org.example.App.desktop"), "[Desktop Entry]\nName=Przykład\nX-Flatpak=org.example.App\n").unwrap();
+        let rec = installed(&p, "org.example.App.desktop").unwrap();
+        assert_eq!((rec.name.as_str(), rec.package.as_str()), ("Przykład", "org.example.App"));
+        assert!(installed(&p, "firefox.desktop").is_none());
         std::fs::remove_dir_all(p.home).unwrap();
     }
 
