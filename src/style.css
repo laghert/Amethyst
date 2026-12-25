@@ -1,0 +1,6 @@
+.crystal-title { font-size: 28px; font-weight: 800; letter-spacing: -0.4px; }
+list.boxed-list, list.boxed-list > row:only-child { border-radius: 14px; }
+.crystal-drop { padding: 26px; border-radius: 22px; border: 2px dashed alpha(currentColor, 0.22); }
+.crystal-drop:drop(active) { border-color: @accent_bg_color; background: alpha(@accent_bg_color, 0.14); box-shadow: none; }
+.crystal-danger { padding: 14px 16px; border-radius: 14px; background: alpha(@error_bg_color, 0.16); }
+progressbar.crystal-progress > trough, progressbar.crystal-progress > trough > progress { min-height: 8px; border-radius: 99px; }

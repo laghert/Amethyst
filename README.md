@@ -1,0 +1,24 @@
+# Amethyst
+
+Instaluje i usuwa programy z innych dystrybucji i Windows na systemie atomic (CrystalOS), bez zmian w samym systemie.
+
+| Plik | Gdzie działa |
+|---|---|
+| `.deb` | kontener Debiana (`amethyst-deb`) |
+| `.rpm` | kontener Fedory (`amethyst-rpm`) |
+| `.pkg.tar.zst`, AUR | kontener Archa (`amethyst-arch`) |
+| `.AppImage` | bezpośrednio, z ikoną w menu |
+| `.exe`, `.msi` | Bottles (Wine) |
+| `.flatpakref` | Flatpak |
+
+Kontenery powstają przy pierwszym użyciu. Lista programów: `~/.local/share/amethyst/apps.json`.
+
+```bash
+cargo test
+cargo run                     # okno
+cargo run -- install plik.deb # terminal; pełna lista: --help
+```
+
+Wymaga: `podman`, `distrobox`, `flatpak`, `bsdtar`, `rpm`.
+
+Ograniczenia: kontener nie jest piaskownicą (program widzi katalog domowy); sterowniki, moduły jądra i usługi systemowe nie zadziałają; wiele gier z anti-cheatem odmawia startu w Wine.

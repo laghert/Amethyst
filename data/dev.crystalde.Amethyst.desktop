@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Amethyst
+Comment=Programy .deb, .rpm, AppImage, AUR i Windows w jednym miejscu
+Comment[en]=Install .deb, .rpm, AppImage, AUR and Windows programs
+Exec=amethyst %f
+Icon=dev.crystalde.Amethyst
+Categories=System;PackageManager;
+Keywords=deb;rpm;appimage;exe;msi;aur;arch;debian;instaluj;
+StartupWMClass=dev.crystalde.Amethyst
+MimeType=application/vnd.debian.binary-package;application/x-deb;application/x-rpm;application/vnd.appimage;application/x-iso9660-appimage;application/x-ms-dos-executable;application/x-msdownload;application/x-msdos-program;application/x-msi;application/vnd.microsoft.portable-executable;application/vnd.flatpak.ref;
