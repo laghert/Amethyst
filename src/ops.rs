@@ -132,10 +132,19 @@ if [ -s squashfs-root/.DirIcon ]; then
 fi
 rm -rf "$dir""#;
 
+// Program bez wpisu w menu (np. terminalowy) dostaje polecenie w ~/.local/bin. Nazwy, które ma
+// już system, zostają w spokoju, bo ~/.local/bin jest w PATH przed /usr/bin.
 const EXPORT: &str = r#"
+found=
 for f in $(LIST | grep '^/usr/share/applications/.*\.desktop$'); do
-  distrobox-export --app "$f" && echo "AMETHYST_DESKTOP=$f"
+  distrobox-export --app "$f" && echo "AMETHYST_DESKTOP=$f" && found=1
 done
+if [ -z "$found" ]; then
+  for f in $(LIST | grep -E '^/usr/(s?bin|games)/[^/]+$'); do
+    [ -e "/run/host/usr/bin/${f##*/}" ] && continue
+    distrobox-export --bin "$f" --export-path "$HOME/.local/bin" && echo "AMETHYST_BIN=$f"
+  done
+fi
 echo "AMETHYST_PKG=$pkg""#;
 
 fn install_script(kind: Kind) -> String {
@@ -191,12 +200,21 @@ pub fn update(reg: &Registry) -> Vec<Task> {
     tasks
 }
 
-fn remove_script(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Deb => r#"pkg=$1; shift; for f; do distrobox-export --app "$f" --delete; done; sudo apt-get remove -y "$pkg""#,
-        Kind::Rpm => r#"pkg=$1; shift; for f; do distrobox-export --app "$f" --delete; done; sudo dnf remove -y "$pkg""#,
-        _ => r#"pkg=$1; shift; for f; do distrobox-export --app "$f" --delete; done; sudo pacman -Rns --noconfirm -- "$pkg""#,
-    }
+/// Argumenty: nazwa pakietu, a potem wyeksportowane pliki (wpisy menu i programy).
+fn remove_script(kind: Kind) -> String {
+    let uninstall = match kind {
+        Kind::Deb => r#"sudo apt-get remove -y "$pkg""#,
+        Kind::Rpm => r#"sudo dnf remove -y "$pkg""#,
+        _ => r#"sudo pacman -Rns --noconfirm -- "$pkg""#,
+    };
+    let unexport = r#"pkg=$1; shift
+for f; do
+  case $f in
+    *.desktop) distrobox-export --app "$f" --delete ;;
+    *) distrobox-export --bin "$f" --export-path "$HOME/.local/bin" --delete ;;
+  esac
+done"#;
+    format!("{unexport}\n{uninstall}")
 }
 
 pub fn valid_aur_name(name: &str) -> bool {
@@ -214,9 +232,18 @@ pub struct Record {
     pub package: String,
     #[serde(default)]
     pub desktop_files: Vec<String>,
+    /// Programy z kontenera dostępne w terminalu.
+    #[serde(default)]
+    pub bins: Vec<String>,
 }
 
 impl Record {
+    /// Polecenia, którymi uruchamia się program bez wpisu w menu.
+    pub fn commands(&self) -> String {
+        let names: Vec<&str> = self.bins.iter().filter_map(|b| b.rsplit('/').next()).take(4).collect();
+        names.join(", ")
+    }
+
     /// Identyfikator wpisu w menu: `distrobox-export` poprzedza nazwę nazwą kontenera.
     pub fn launcher(&self) -> Option<String> {
         if self.kind == Kind::Flatpak {
@@ -384,12 +411,13 @@ pub fn prepare(paths: &Paths, kind: Kind, source: &str) -> Result<Install, Strin
 pub fn record(paths: &Paths, done: &Install, output: &[String]) -> Result<Record, String> {
     let marker = |m: &str| output.iter().filter_map(|l| l.strip_prefix(m).map(str::to_string)).collect::<Vec<_>>();
     let file_stem = Path::new(&done.source).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| done.source.clone());
-    let mut rec = Record { id: String::new(), name: file_stem.clone(), kind: done.kind, package: done.source.clone(), desktop_files: Vec::new() };
+    let mut rec = Record { id: String::new(), name: file_stem.clone(), kind: done.kind, package: done.source.clone(), desktop_files: Vec::new(), bins: Vec::new() };
     match done.kind {
         Kind::Deb | Kind::Rpm | Kind::Aur | Kind::Arch => {
             rec.package = marker("AMETHYST_PKG=").pop().ok_or("instalacja nie zwróciła nazwy pakietu")?;
             rec.name = rec.package.clone();
             rec.desktop_files = marker("AMETHYST_DESKTOP=");
+            rec.bins = marker("AMETHYST_BIN=");
         }
         Kind::AppImage => {
             let desktop = paths.applications().join(format!("amethyst-appimage-{file_stem}.desktop"));
@@ -428,10 +456,10 @@ pub fn record(paths: &Paths, done: &Install, output: &[String]) -> Result<Record
 pub fn removal(rec: &Record) -> Vec<Task> {
     match rec.kind.container() {
         Some((name, _)) => {
-            let mut argv: Vec<String> = ["distrobox", "enter", "--name", name, "--", "sh", "-c", remove_script(rec.kind), "sh", &rec.package]
+            let mut argv: Vec<String> = ["distrobox", "enter", "--name", name, "--", "sh", "-c", &remove_script(rec.kind), "sh", &rec.package]
                 .map(String::from)
                 .to_vec();
-            argv.extend(rec.desktop_files.iter().cloned());
+            argv.extend(rec.desktop_files.iter().chain(&rec.bins).cloned());
             vec![Task { title: format!("Usuwanie {}", rec.name), argv }]
         }
         None if rec.kind == Kind::AppImage => {
@@ -487,10 +515,21 @@ mod tests {
 
     #[test]
     fn launcher_matches_exported_entry() {
-        let mut r = Record { id: "deb-a".into(), name: "a".into(), kind: Kind::Deb, package: "a".into(), desktop_files: vec!["/usr/share/applications/a.desktop".into()] };
+        let mut r = Record { id: "deb-a".into(), name: "a".into(), kind: Kind::Deb, package: "a".into(), desktop_files: vec!["/usr/share/applications/a.desktop".into()], bins: Vec::new() };
         assert_eq!(r.launcher().as_deref(), Some("amethyst-deb-a.desktop"));
         r.desktop_files.clear();
         assert_eq!(r.launcher(), None);
+    }
+
+    #[test]
+    fn terminal_programs_are_recorded_and_removed() {
+        let p = temp("bin");
+        let i = Install { kind: Kind::Deb, source: "/x/a.deb".into(), tasks: Vec::new() };
+        let out = ["AMETHYST_BIN=/usr/games/hello".to_string(), "AMETHYST_PKG=hello".into()];
+        let rec = record(&p, &i, &out).unwrap();
+        assert_eq!(rec.commands(), "hello");
+        assert!(removal(&rec)[0].argv.contains(&"/usr/games/hello".to_string()));
+        std::fs::remove_dir_all(p.home).unwrap();
     }
 
     #[test]
@@ -506,7 +545,7 @@ mod tests {
 
     #[test]
     fn update_covers_each_container_once() {
-        let rec = |id: &str, kind| Record { id: id.into(), name: id.into(), kind, package: id.into(), desktop_files: Vec::new() };
+        let rec = |id: &str, kind| Record { id: id.into(), name: id.into(), kind, package: id.into(), desktop_files: Vec::new(), bins: Vec::new() };
         let reg = Registry { apps: vec![rec("a", Kind::Deb), rec("b", Kind::Deb), rec("c", Kind::Arch), rec("d", Kind::Aur), rec("e", Kind::Windows)] };
         assert_eq!(update(&reg).len(), 3);
     }

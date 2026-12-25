@@ -16,6 +16,7 @@ struct Win {
     back: gtk::Button,
     /// Trwające polecenie; zamknięcie okna je przerywa.
     cancel: std::cell::RefCell<Cancel>,
+    busy: std::cell::Cell<bool>,
 }
 
 pub fn run(file: Option<String>) -> ExitCode {
@@ -28,13 +29,25 @@ pub fn run(file: Option<String>) -> ExitCode {
         header.pack_start(&back);
         view.add_top_bar(&header);
         let window = adw::ApplicationWindow::builder().application(app).title("Amethyst").default_width(680).default_height(640).width_request(360).height_request(320).content(&view).build();
-        let win = Rc::new(Win { window, view, back, cancel: Default::default() });
+        let win = Rc::new(Win { window, view, back, cancel: Default::default(), busy: Default::default() });
         let w = win.clone();
         win.back.connect_clicked(move |_| home(&w));
         let w = win.clone();
         win.window.connect_close_request(move |_| {
-            w.cancel.borrow().cancel();
-            glib::Propagation::Proceed
+            if !w.busy.get() {
+                return glib::Propagation::Proceed;
+            }
+            let dialog = adw::AlertDialog::new(Some("Przerwać instalację?"), Some("Trwa praca. Zamknięcie okna ją przerwie."));
+            dialog.add_responses(&[("no", "Zostaw"), ("yes", "Przerwij i zamknij")]);
+            dialog.set_response_appearance("yes", adw::ResponseAppearance::Destructive);
+            let win = w.clone();
+            dialog.connect_response(Some("yes"), move |_, _| {
+                win.busy.set(false);
+                win.cancel.borrow().cancel();
+                win.window.close();
+            });
+            dialog.present(Some(&w.window));
+            glib::Propagation::Stop
         });
         match &file {
             Some(f) => confirm(&win, f),
@@ -117,7 +130,13 @@ fn confirm_kind(win: &Rc<Win>, kind: Kind, source: String) {
     button.connect_clicked(move |_| match ops::prepare(&Paths::current(), kind, &source) {
         Err(e) => message(&win, "dialog-error-symbolic", "Nie można zainstalować", &e),
         Ok(plan) => run_tasks(&win, plan.tasks.clone(), move |out| {
-            ops::record(&Paths::current(), &plan, &out).map(|r| (format!("Zainstalowano: {}", r.name), r.launcher()))
+            ops::record(&Paths::current(), &plan, &out).map(|r| {
+                let mut text = format!("Zainstalowano: {}", r.name);
+                if !r.bins.is_empty() {
+                    text = format!("{text}. Uruchom w terminalu: {}", r.commands());
+                }
+                (text, r.launcher())
+            })
         }),
     });
 }
@@ -129,6 +148,7 @@ fn run_tasks(win: &Rc<Win>, tasks: Vec<Task>, done: impl FnOnce(Vec<String>) -> 
     let progress = TaskView::new();
     let cancel = Cancel::default();
     win.cancel.replace(cancel.clone());
+    win.busy.set(true);
     let buttons = gtk::Box::builder().spacing(12).halign(gtk::Align::Center).build();
     let close = gtk::Button::builder().label("Przerwij").css_classes(["pill"]).build();
     buttons.append(&close);
@@ -138,8 +158,10 @@ fn run_tasks(win: &Rc<Win>, tasks: Vec<Task>, done: impl FnOnce(Vec<String>) -> 
     // Po zakończeniu ten sam przycisk wraca do listy.
     close.connect_clicked(move |_| {
         c.cancel();
+        w.busy.set(false);
         home(&w);
     });
+    let win = win.clone();
     glib::spawn_future_local(async move {
         let mut output = Vec::new();
         for (i, t) in tasks.iter().enumerate() {
@@ -157,6 +179,7 @@ fn run_tasks(win: &Rc<Win>, tasks: Vec<Task>, done: impl FnOnce(Vec<String>) -> 
                         progress.set_step(&format!("Nie udało się: {}", t.title), fraction);
                         progress.expand();
                         close.set_label("Wróć do listy");
+                        finished(&win, &format!("Nie udało się: {}", t.title));
                         return;
                     }
                 }
@@ -165,16 +188,33 @@ fn run_tasks(win: &Rc<Win>, tasks: Vec<Task>, done: impl FnOnce(Vec<String>) -> 
         match done(output) {
             Ok((text, launcher)) => {
                 progress.set_step(&text, 1.0);
+                finished(&win, &text);
                 if let Some(id) = launcher.filter(|id| gio_app(id).is_some()) {
                     let open = gtk::Button::builder().label("Otwórz").css_classes(["pill", "suggested-action"]).build();
                     open.connect_clicked(move |_| launch(&id));
                     buttons.append(&open);
                 }
             }
-            Err(e) => progress.set_step(&e, 1.0),
+            Err(e) => {
+                progress.set_step(&e, 1.0);
+                finished(&win, &e);
+            }
         }
         close.set_label("Wróć do listy");
     });
+}
+
+/// Po pracy w tle daje znać przez powiadomienia pulpitu.
+fn finished(win: &Win, text: &str) {
+    // Przerwane przez użytkownika: nie ma o czym powiadamiać.
+    if !win.busy.replace(false) {
+        return;
+    }
+    if !win.window.is_active() && let Some(app) = win.window.application() {
+        let notification = gio::Notification::new("Amethyst");
+        notification.set_body(Some(text));
+        app.send_notification(None, &notification);
+    }
 }
 
 fn gio_app(id: &str) -> Option<gio::AppInfo> {
@@ -266,7 +306,8 @@ fn drop_zone(win: &Rc<Win>) -> gtk::Box {
 }
 
 fn app_row(win: &Rc<Win>, rec: Record) -> adw::ActionRow {
-    let row = adw::ActionRow::builder().title(theme::escape(&rec.name)).subtitle(rec.kind.label()).build();
+    let subtitle = if rec.bins.is_empty() { rec.kind.label().to_string() } else { format!("{} · w terminalu: {}", rec.kind.label(), rec.commands()) };
+    let row = adw::ActionRow::builder().title(theme::escape(&rec.name)).subtitle(theme::escape(&subtitle)).build();
     let app = rec.launcher().and_then(|id| gio_app(&id).map(|a| (id, a)));
     let icon = gtk::Image::builder().pixel_size(32).icon_name("application-x-executable").build();
     if let Some((id, info)) = app {

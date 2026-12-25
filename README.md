@@ -11,7 +11,7 @@ Instaluje i usuwa programy z innych dystrybucji i Windows na systemie atomic (Cr
 | `.exe`, `.msi` | Bottles (Wine) |
 | `.flatpakref` | Flatpak |
 
-Kontenery powstają przy pierwszym użyciu. Lista programów: `~/.local/share/amethyst/apps.json`.
+Programy bez ikony w menu dostają polecenie w `~/.local/bin`. Kontenery powstają przy pierwszym użyciu. Lista programów: `~/.local/share/amethyst/apps.json`.
 
 ```bash
 cargo test
