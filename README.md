@@ -1,6 +1,6 @@
 # Amethyst
 
-Instaluje i usuwa programy z innych dystrybucji i Windows na systemie atomic (CrystalOS), bez zmian w samym systemie.
+Okno do instalowania i usuwania programów. Całą pracę wykonuje [`lpm`](../lpm): jeden silnik, jeden rejestr. Instaluje i usuwa programy z innych dystrybucji i Windows na systemie atomic (CrystalOS), bez zmian w samym systemie.
 
 | Plik | Gdzie działa |
 |---|---|
@@ -11,7 +11,7 @@ Instaluje i usuwa programy z innych dystrybucji i Windows na systemie atomic (Cr
 | `.exe`, `.msi` | Bottles (Wine) |
 | `.flatpakref` | Flatpak |
 
-Programy bez ikony w menu dostają polecenie w `~/.local/bin`. Kontenery powstają przy pierwszym użyciu. Lista programów: `~/.local/share/amethyst/apps.json`.
+Programy bez ikony w menu dostają polecenie w `~/.local/bin`. Kontenery powstają przy pierwszym użyciu. Lista programów należy do `lpm` (stary rejestr Amethystem przenosi się sam). Polecenia terminalowe `amethyst …` trafiają do `lpm`.
 
 ```bash
 cargo test
@@ -19,6 +19,6 @@ cargo run                     # okno
 cargo run -- install plik.deb # terminal; pełna lista: --help
 ```
 
-Wymaga: `podman`, `distrobox`, `flatpak`, `bsdtar`, `rpm`.
+Wymaga: `lpm`, `podman`, `distrobox`, `flatpak`, `bsdtar`, `rpm`.
 
 Ograniczenia: kontener nie jest piaskownicą (program widzi katalog domowy); sterowniki, moduły jądra i usługi systemowe nie zadziałają; wiele gier z anti-cheatem odmawia startu w Wine.

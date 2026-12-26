@@ -1,6 +1,6 @@
 //! Okno Amethyst: lista programów, potwierdzenie instalacji i postęp.
 
-use crate::ops::{self, Kind, Paths, Record, Registry, Task};
+use crate::ops::{self, Kind, Message, Record};
 use crate::task::{Cancel, Event, TaskView, spawn};
 use crate::theme;
 use adw::prelude::*;
@@ -62,9 +62,9 @@ pub fn run(open: Open) -> ExitCode {
         }
         win.window.present();
         if let Open::Uninstall(id) = &open {
-            match ops::installed(&Paths::current(), id) {
+            match ops::installed(id) {
                 Some(rec) => ask_remove(&win, rec),
-                None => message(&win, "dialog-information-symbolic", "Nie można odinstalować", "Ten program nie został zainstalowany przez Amethyst ani Flatpak."),
+                None => message(&win, "dialog-information-symbolic", "Nie można odinstalować", "Tego programu nie instalował lpm i nie jest to Flatpak."),
             }
         }
     });
@@ -81,20 +81,13 @@ fn message(win: &Win, icon: &str, title: &str, text: &str) {
     win.view.set_content(Some(&adw::StatusPage::builder().icon_name(icon).title(title).description(theme::escape(text)).build()));
 }
 
+/// Gdy `lpm` nie ma nic do dodania o tym rodzaju.
 fn warning(kind: Kind) -> &'static str {
     match kind {
         Kind::Aur => "Pakiety AUR tworzą użytkownicy i nikt ich nie weryfikuje.",
-        Kind::Windows => "Program uruchomi się przez Wine w Bottles. Nie każdy zadziała, a gry z ochroną anti-cheat często odmawiają startu.",
         Kind::Flatpak => "Program ma dostęp tylko do tego, na co pozwala jego paczka.",
-        Kind::AppImage => "Program dostanie dostęp do Twoich plików. Instaluj tylko z zaufanych źródeł.",
-        _ => "Program działa w kontenerze, ale widzi Twoje pliki. Instaluj tylko z zaufanych źródeł. Sterowniki i usługi systemowe tak nie zadziałają.",
+        _ => "Instaluj tylko z zaufanych źródeł: program widzi Twoje pliki.",
     }
-}
-
-fn first_use(kind: Kind) -> Option<&'static str> {
-    let (container, _) = kind.container()?;
-    let ready = std::process::Command::new("podman").args(["container", "exists", container]).status().is_ok_and(|s| s.success());
-    (!ready).then_some("Pierwszy program tego rodzaju pobierze kilkaset MB potrzebnych plików.")
 }
 
 /// Plik z internetu nigdy nie instaluje się bez potwierdzenia.
@@ -110,7 +103,16 @@ fn confirm(win: &Rc<Win>, source: &str) {
 fn confirm_kind(win: &Rc<Win>, kind: Kind, source: String) {
     win.back.set_visible(true);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 20);
-    let info = ops::describe(kind, &source);
+    let plan = if kind == Kind::Aur {
+        Ok(ops::Plan::default())
+    } else {
+        ops::plan(&source)
+    };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(e) => return message(win, "dialog-error-symbolic", "Nie można zainstalować", &e),
+    };
+    let info = plan.description;
     let name = info.as_deref().and_then(|i| i.lines().next()).map_or_else(
         || std::path::Path::new(&source).file_name().map_or_else(|| source.clone(), |n| n.to_string_lossy().into_owned()),
         str::to_string,
@@ -129,34 +131,30 @@ fn confirm_kind(win: &Rc<Win>, kind: Kind, source: String) {
             row("Rozmiar pliku", &glib::format_size(m.len()));
         }
     }
-    if let Some(note) = first_use(kind) {
-        row("Pierwsze użycie", note);
-    }
     body.append(&facts);
-    body.append(&gtk::Label::builder().label(warning(kind)).wrap(true).xalign(0.0).css_classes(["crystal-danger"]).build());
+    body.append(&gtk::Label::builder().label(plan.warning.as_deref().unwrap_or(warning(kind))).wrap(true).xalign(0.0).css_classes(["crystal-danger"]).build());
     let button = gtk::Button::builder().label("Zainstaluj").css_classes(["suggested-action", "pill"]).halign(gtk::Align::Center).build();
     body.append(&button);
     win.view.set_content(Some(&page(&body)));
     win.window.set_default_widget(Some(&button));
     button.grab_focus();
     let win = win.clone();
-    button.connect_clicked(move |_| match ops::prepare(&Paths::current(), kind, &source) {
-        Err(e) => message(&win, "dialog-error-symbolic", "Nie można zainstalować", &e),
-        Ok(plan) => run_tasks(&win, plan.tasks.clone(), move |out| {
-            ops::record(&Paths::current(), &plan, &out).map(|r| {
-                let mut text = format!("Zainstalowano: {}", r.name);
-                if !r.bins.is_empty() {
-                    text = format!("{text}. Uruchom w terminalu: {}", r.commands());
-                }
-                (text, r.launcher())
-            })
-        }),
+    button.connect_clicked(move |_| {
+        run_lpm(&win, ops::install(kind, &source), |id, name, _| {
+            let record = ops::list().ok().and_then(|l| l.into_iter().find(|r| r.id == id));
+            let mut text = format!("Zainstalowano: {name}");
+            if let Some(r) = record.as_ref().filter(|r| !r.commands.is_empty()) {
+                text = format!("{text}. Uruchom w terminalu: {}", r.commands);
+            }
+            (text, record.and_then(|r| r.desktop))
+        });
     });
 }
 
-type Done = Result<(String, Option<String>), String>;
+/// Z identyfikatora, nazwy i znacznika „zostaje na liście” robi tekst końcowy i wpis do otwarcia.
+type Done = (String, Option<String>);
 
-fn run_tasks(win: &Rc<Win>, tasks: Vec<Task>, done: impl FnOnce(Vec<String>) -> Done + 'static) {
+fn run_lpm(win: &Rc<Win>, argv: Vec<String>, done: impl FnOnce(String, String, bool) -> Done + 'static) {
     win.back.set_visible(false);
     let progress = TaskView::new();
     let cancel = Cancel::default();
@@ -176,41 +174,47 @@ fn run_tasks(win: &Rc<Win>, tasks: Vec<Task>, done: impl FnOnce(Vec<String>) -> 
     });
     let win = win.clone();
     glib::spawn_future_local(async move {
-        let mut output = Vec::new();
-        for (i, t) in tasks.iter().enumerate() {
-            let fraction = i as f64 / tasks.len() as f64;
-            progress.set_step(&t.title, fraction);
-            let rx = spawn(&t.argv, None, &cancel);
-            while let Ok(ev) = rx.recv().await {
-                match ev {
-                    Event::Line(l) => {
-                        progress.log(&l);
-                        output.push(l);
+        progress.set_step("Przygotowuję…", 0.0);
+        let rx = spawn(&argv, None, &cancel);
+        let (mut result, mut error) = (None, None);
+        let (mut title, mut fraction) = (String::new(), 0.0);
+        while let Ok(ev) = rx.recv().await {
+            match ev {
+                Event::Line(l) => match ops::message(&l) {
+                    Message::Step { title: t, index, total } => {
+                        fraction = index.saturating_sub(1) as f64 / total.max(1) as f64;
+                        progress.set_step(&t, fraction);
+                        title = t;
                     }
-                    Event::Exit(true) => break,
-                    Event::Exit(false) => {
-                        progress.set_step(&format!("Nie udało się: {}", t.title), fraction);
-                        progress.expand();
-                        close.set_label("Wróć do listy");
-                        finished(&win, &format!("Nie udało się: {}", t.title));
-                        return;
+                    Message::Log(l) => progress.log(&l),
+                    Message::Done { id, name, kept } => result = Some((id, name, kept)),
+                    Message::Failed(e) => {
+                        progress.log(&e);
+                        error = Some(e);
                     }
+                },
+                Event::Exit(ok) => {
+                    // kod 3: aktualizacja pominęła zepsutą wersję, to nie jest błąd programów
+                    if !ok && error.is_none() {
+                        error = Some(format!("Nie udało się: {title}"));
+                    }
+                    break;
                 }
             }
         }
-        match done(output) {
-            Ok((text, launcher)) => {
-                progress.set_step(&text, 1.0);
-                finished(&win, &text);
-                if let Some(id) = launcher.filter(|id| gio_app(id).is_some()) {
-                    let open = gtk::Button::builder().label("Otwórz").css_classes(["pill", "suggested-action"]).build();
-                    open.connect_clicked(move |_| launch(&id));
-                    buttons.append(&open);
-                }
-            }
-            Err(e) => {
-                progress.set_step(&e, 1.0);
-                finished(&win, &e);
+        if let Some(e) = error {
+            progress.set_step(&e, fraction);
+            progress.expand();
+            finished(&win, &e);
+        } else {
+            let (id, name, kept) = result.unwrap_or_default();
+            let (text, launcher) = done(id, name, kept);
+            progress.set_step(&text, 1.0);
+            finished(&win, &text);
+            if let Some(id) = launcher.filter(|id| gio_app(id).is_some()) {
+                let open = gtk::Button::builder().label("Otwórz").css_classes(["pill", "suggested-action"]).build();
+                open.connect_clicked(move |_| launch(&id));
+                buttons.append(&open);
             }
         }
         close.set_label("Wróć do listy");
@@ -249,17 +253,16 @@ fn home(win: &Rc<Win>) {
     body.append(&theme::heading("Amethyst", "Programy z Debiana, Ubuntu, Fedory, Archa i Windows w jednym miejscu."));
     body.append(&drop_zone(win));
 
-    let registry = Registry::load(&Paths::current().registry());
     let list = adw::PreferencesGroup::builder().title("Zainstalowane").build();
-    match registry {
+    match ops::list() {
         Err(e) => list.set_description(Some(&theme::escape(&e))),
-        Ok(reg) if reg.apps.is_empty() => list.set_description(Some("Jeszcze nic. Upuść plik powyżej albo otwórz go dwuklikiem.")),
-        Ok(reg) => {
+        Ok(apps) if apps.is_empty() => list.set_description(Some("Jeszcze nic. Upuść plik powyżej albo otwórz go dwuklikiem.")),
+        Ok(apps) => {
             let update = gtk::Button::builder().label("Aktualizuj wszystkie").css_classes(["flat"]).valign(gtk::Align::Center).build();
             list.set_header_suffix(Some(&update));
-            let (w, tasks) = (win.clone(), ops::update(&reg));
-            update.connect_clicked(move |_| run_tasks(&w, tasks.clone(), |_| Ok(("Programy są aktualne".into(), None))));
-            for rec in reg.apps {
+            let w = win.clone();
+            update.connect_clicked(move |_| run_lpm(&w, ops::update(), |_, _, _| ("Programy są aktualne".into(), None)));
+            for rec in apps {
                 list.add(&app_row(win, rec));
             }
         }
@@ -286,7 +289,7 @@ fn home(win: &Rc<Win>) {
 fn drop_zone(win: &Rc<Win>) -> gtk::Box {
     let zone = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).css_classes(["crystal-drop"]).build();
     zone.append(&gtk::Image::builder().icon_name("folder-download-symbolic").pixel_size(32).css_classes(["dim-label"]).build());
-    zone.append(&gtk::Label::builder().label("Upuść tu plik .deb, .rpm, .AppImage, .exe lub .msi").wrap(true).justify(gtk::Justification::Center).build());
+    zone.append(&gtk::Label::builder().label("Upuść tu plik .deb, .rpm, .AppImage, .exe, .msi lub .flatpakref").wrap(true).justify(gtk::Justification::Center).build());
     let choose = gtk::Button::builder().label("Wybierz plik").css_classes(["pill", "suggested-action"]).halign(gtk::Align::Center).build();
     zone.append(&choose);
     let w = win.clone();
@@ -319,9 +322,9 @@ fn drop_zone(win: &Rc<Win>) -> gtk::Box {
 }
 
 fn app_row(win: &Rc<Win>, rec: Record) -> adw::ActionRow {
-    let subtitle = if rec.bins.is_empty() { rec.kind.label().to_string() } else { format!("{} · w terminalu: {}", rec.kind.label(), rec.commands()) };
+    let subtitle = if rec.commands.is_empty() { rec.kind.label().to_string() } else { format!("{} · w terminalu: {}", rec.kind.label(), rec.commands) };
     let row = adw::ActionRow::builder().title(theme::escape(&rec.name)).subtitle(theme::escape(&subtitle)).build();
-    let app = rec.launcher().and_then(|id| gio_app(&id).map(|a| (id, a)));
+    let app = rec.desktop.clone().and_then(|id| gio_app(&id).map(|a| (id, a)));
     let icon = gtk::Image::builder().pixel_size(32).icon_name("application-x-executable").build();
     if let Some((id, info)) = app {
         if let Some(i) = info.icon() {
@@ -346,20 +349,16 @@ fn app_row(win: &Rc<Win>, rec: Record) -> adw::ActionRow {
 }
 
 fn ask_remove(win: &Rc<Win>, rec: Record) {
-    let text = if rec.kind == Kind::Windows { "Otworzy się Bottles: usuń tam program. Z tej listy zniknie od razu." } else { "Program zostanie usunięty. Jego pliki w katalogu domowym zostaną." };
+    let text = if rec.kind == Kind::Windows { "Otworzy się Bottles: usuń tam program. Na tej liście pozycja zostanie." } else { "Program zostanie usunięty. Jego pliki w katalogu domowym zostaną." };
     let dialog = adw::AlertDialog::new(Some(&format!("Odinstalować {}?", rec.name)), Some(text));
     dialog.add_responses(&[("no", "Anuluj"), ("yes", "Odinstaluj")]);
     dialog.set_response_appearance("yes", adw::ResponseAppearance::Destructive);
     let w = win.clone();
     dialog.connect_response(Some("yes"), move |_, _| {
         let rec = rec.clone();
-        run_tasks(&w, ops::removal(&rec), move |_| {
-            let path = Paths::current().registry();
-            let mut reg = Registry::load(&path)?;
-            if reg.take(&rec.id).is_some() {
-                reg.save(&path)?;
-            }
-            Ok((format!("Usunięto: {}", rec.name), None))
+        run_lpm(&w, ops::remove(&rec), move |_, _, kept| {
+            let text = if kept { "Otwarto Bottles".to_string() } else { format!("Usunięto: {}", rec.name) };
+            (text, None)
         });
     });
     dialog.present(Some(&win.window));
