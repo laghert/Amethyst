@@ -2,6 +2,8 @@
 
 Okno do instalowania i usuwania programów. Całą pracę wykonuje [`lpm`](../lpm): jeden silnik, jeden rejestr. Instaluje i usuwa programy z innych dystrybucji i Windows na systemie atomic (CrystalOS), bez zmian w samym systemie.
 
+Okno pokazuje siatkę aplikacji (klik uruchamia, prawy przycisk odinstalowuje). Plik instaluje się przeciągnięciem ikony do „Aplikacji” albo przyciskiem.
+
 | Plik | Gdzie działa |
 |---|---|
 | `.deb` | kontener Debiana (`amethyst-deb`) |

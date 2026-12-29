@@ -2,7 +2,6 @@
 //! Wspólne z `CrystalOS/crates/ui/src/theme.rs`.
 //! Liczby pochodzą z `crystal-core/src/design.rs` (panel 16,18,23; krawędź 9%; promienie 22/14/10).
 
-use adw::prelude::*;
 
 const LAYOUT: &str = include_str!("style.css");
 
@@ -68,21 +67,6 @@ pub fn install() {
     if let Some(accent) = shell.accent {
         add_css(&display, &format!(":root {{ --accent-bg-color: {accent}; }}"));
     }
-}
-
-/// Większość tekstów pochodzi z plików i sieci, a etykiety Adwaita czytają znaczniki.
-pub fn escape(text: &str) -> gtk::glib::GString {
-    gtk::glib::markup_escape_text(text)
-}
-
-/// Nagłówek strony: tytuł i jedno zdanie.
-pub fn heading(title: &str, description: &str) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    b.append(&gtk::Label::builder().label(title).xalign(0.0).wrap(true).css_classes(["crystal-title"]).build());
-    if !description.is_empty() {
-        b.append(&gtk::Label::builder().label(description).xalign(0.0).wrap(true).css_classes(["dim-label"]).build());
-    }
-    b
 }
 
 #[cfg(test)]

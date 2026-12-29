@@ -4,3 +4,12 @@ list.boxed-list, list.boxed-list > row:only-child { border-radius: 14px; }
 .crystal-drop:drop(active) { border-color: @accent_bg_color; background: alpha(@accent_bg_color, 0.14); box-shadow: none; }
 .crystal-danger { padding: 14px 16px; border-radius: 14px; background: alpha(@error_bg_color, 0.16); }
 progressbar.crystal-progress > trough, progressbar.crystal-progress > trough > progress { min-height: 8px; border-radius: 99px; }
+.am-app { padding: 8px 4px; border-radius: 14px; }
+.am-hero { border-radius: 14px; border: 1px solid alpha(currentColor, 0.08); padding: 24px 16px;
+  background: radial-gradient(circle at 50% 30%, rgba(242, 87, 207, 0.22), transparent 55%); }
+.am-badge { min-width: 40px; min-height: 40px; border-radius: 99px; color: #ffffff; background: #2ea86a; }
+.am-badge.warn { background: #c9701c; }
+.am-target { padding: 14px; border-radius: 22px; border: 2px dashed @accent_bg_color; background: alpha(@accent_bg_color, 0.12); }
+.am-target:drop(active) { background: alpha(@accent_bg_color, 0.3); box-shadow: none; }
+.am-arrow { font-size: 34px; color: #f257cf; }
+.am-drop { padding: 16px; }

@@ -1,5 +1,6 @@
 //! Amethyst: okno do instalowania i usuwania programów. Całą pracę wykonuje `lpm`.
 
+mod dock;
 mod gui;
 mod ops;
 mod task;
