@@ -193,11 +193,16 @@ fn offer(win: &Rc<Win>, kind: Kind, source: String, plan: ops::Plan) {
         str::to_string,
     );
     let body = centered();
-    body.append(&label(&format!("Zainstalować {name}?"), "title-2"));
-    body.append(&label("Przeciągnij ikonę do Aplikacji", "dim-label"));
+    let title = if plan.replaces.is_some() { format!("Zastąpić zainstalowaną wersję {name}?") } else { format!("Zainstalować {name}?") };
+    body.append(&label(&title, "title-2"));
+    let hint = plan.replaces.as_ref().map_or_else(|| "Przeciągnij ikonę do Aplikacji".to_string(), |old| format!("Obecna ({old}) trafi do kosza."));
+    body.append(&label(&hint, "dim-label"));
 
     let drag = gtk::Box::builder().spacing(18).halign(gtk::Align::Center).margin_top(18).margin_bottom(18).build();
     let app = big_icon("application-x-executable", &name);
+    if let (Some(path), Some(image)) = (&plan.icon, app.first_child().and_downcast::<gtk::Image>()) {
+        image.set_from_file(Some(path));
+    }
     let drag_source = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
     drag_source.connect_prepare(|_, _, _| Some(gdk::ContentProvider::for_value(&"install".to_value())));
     let picture = app.downgrade();
@@ -214,7 +219,7 @@ fn offer(win: &Rc<Win>, kind: Kind, source: String, plan: ops::Plan) {
     drag.append(&folder);
     body.append(&drag);
 
-    let button = pill("Zainstaluj", "suggested-action");
+    let button = pill(if plan.replaces.is_some() { "Zastąp" } else { "Zainstaluj" }, "suggested-action");
     body.append(&button);
     if kind == Kind::AppImage {
         let once = pill("Uruchom bez instalowania", "flat");

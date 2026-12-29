@@ -160,6 +160,10 @@ pub fn list() -> Result<Vec<Record>, String> {
 pub struct Plan {
     pub description: Option<String>,
     pub warning: Option<String>,
+    /// Ikona wyjęta z pliku przez `lpm`.
+    pub icon: Option<String>,
+    /// Starsza wersja, którą ta instalacja zastąpi.
+    pub replaces: Option<String>,
 }
 
 pub fn plan(path: &str) -> Result<Plan, String> {
@@ -168,6 +172,8 @@ pub fn plan(path: &str) -> Result<Plan, String> {
     Ok(Plan {
         description: text("description"),
         warning: text("warning"),
+        icon: text("icon"),
+        replaces: text("replaces"),
     })
 }
 
