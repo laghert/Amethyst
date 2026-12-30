@@ -353,20 +353,45 @@ fn offer(win: &Rc<Win>, kind: Kind, source: String, plan: ops::Plan) {
     stage.append(&folder);
     body.append(&stage);
 
-    let hint = plan.replaces.as_ref().map_or_else(
-        || "Przeciągnij ikonę do Aplikacji, żeby zainstalować".to_string(),
-        |old| format!("Przeciągnij do Aplikacji. Obecna wersja ({old}) trafi do kosza."),
-    );
-    body.append(&label(&hint, "cl-body"));
-    body.append(&label(plan.warning.as_deref().unwrap_or(warning(kind)), "cl-small"));
-
-    let install = {
-        let (win, name, source) = (win.clone(), name.clone(), source.clone());
-        Rc::new(move || install(&win, kind, &source, &name, plan.icon.as_deref()))
+    let mode = ops::classify_install(&source, plan.replaces.as_deref());
+    let hint = match &mode {
+        ops::InstallMode::Fresh => "Przeciągnij ikonę do Aplikacji, żeby zainstalować".to_string(),
+        ops::InstallMode::Update { old, new } => {
+            format!("Aktualizacja: {old} → {new}. Przeciągnij do Aplikacji, żeby zastąpić starszą wersję.")
+        }
+        ops::InstallMode::Downgrade { old, new } => {
+            format!("Uwaga: cofasz wersję ({old} → {new}). To może być niekompatybilne z Twoimi danymi.")
+        }
+        ops::InstallMode::Same(ver) => {
+            format!("Ta sama wersja ({ver}) jest już zainstalowana.")
+        }
     };
-    let button = ui::button(if plan.replaces.is_some() { "Zastąp" } else { "Zainstaluj" }, Button::Primary);
-    let go = install.clone();
-    button.connect_clicked(move |_| go());
+    body.append(&label(&hint, "cl-body"));
+    if matches!(mode, ops::InstallMode::Downgrade { .. }) {
+        let warn = label("Zalecamy zainstalowanie obok albo pozostanie przy obecnej wersji.", "cl-small");
+        warn.add_css_class("warning");
+        body.append(&warn);
+    } else {
+        body.append(&label(plan.warning.as_deref().unwrap_or(warning(kind)), "cl-small"));
+    }
+
+    let install_primary = {
+        let (win, name, source, icon) = (win.clone(), name.clone(), source.clone(), plan.icon.clone());
+        Rc::new(move || install(&win, kind, &source, &name, icon.as_deref(), None))
+    };
+    let primary_label = match &mode {
+        ops::InstallMode::Fresh => "Zainstaluj",
+        ops::InstallMode::Update { .. } => "Zaktualizuj",
+        ops::InstallMode::Downgrade { .. } => "Zainstaluj starszą",
+        ops::InstallMode::Same(_) => "Już zainstalowano",
+    };
+    let button = ui::button(primary_label, Button::Primary);
+    if matches!(mode, ops::InstallMode::Same(_)) {
+        button.set_sensitive(false);
+    } else {
+        let go = install_primary.clone();
+        button.connect_clicked(move |_| go());
+    }
     let cancel = close_button(win, "Anuluj");
     let once = ui::button("Uruchom raz", Button::Ghost);
     let (w, file) = (win.clone(), source.clone());
@@ -374,17 +399,52 @@ fn offer(win: &Rc<Win>, kind: Kind, source: String, plan: ops::Plan) {
         Ok(()) => w.window.close(),
         Err(e) => message(&w, "Nie udało się uruchomić", &e.to_string()),
     });
+
+    // Mały przycisk dodatkowy: „Zainstaluj obok” (update/downgrade) albo „Nadpisz” (ta sama wersja).
+    let extra_btn: Option<gtk::Button> = match &mode {
+        ops::InstallMode::Update { new, .. } | ops::InstallMode::Downgrade { new, .. } => {
+            let b = ui::button("Zainstaluj obok", Button::Ghost);
+            b.add_css_class("small");
+            let (win, name, source, icon, suffix) = (
+                win.clone(),
+                name.clone(),
+                source.clone(),
+                plan.icon.clone(),
+                new.clone(),
+            );
+            b.connect_clicked(move |_| install(&win, kind, &source, &name, icon.as_deref(), Some(&suffix)));
+            Some(b)
+        }
+        ops::InstallMode::Same(_) => {
+            let b = ui::button("Nadpisz", Button::Ghost);
+            b.add_css_class("small");
+            let go = install_primary.clone();
+            b.connect_clicked(move |_| go());
+            Some(b)
+        }
+        ops::InstallMode::Fresh => None,
+    };
+
     let left = (kind == Kind::AppImage).then(|| once.upcast_ref::<gtk::Widget>());
-    show(win, &body, Some(&footer(left, &[&cancel, &button])), true);
-    win.window.set_default_widget(Some(&button));
-    button.grab_focus();
+    if let Some(ref extra) = extra_btn {
+        show(win, &body, Some(&footer(left, &[&cancel, extra, &button])), true);
+    } else {
+        show(win, &body, Some(&footer(left, &[&cancel, &button])), true);
+    }
+    if button.is_sensitive() {
+        win.window.set_default_widget(Some(&button));
+        button.grab_focus();
+    } else if let Some(ref extra) = extra_btn {
+        extra.grab_focus();
+    }
 
     let target = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+    let allow_drop = !matches!(mode, ops::InstallMode::Same(_));
     target.connect_drop(move |_, value, _, _| {
-        let ours = value.get::<String>().is_ok_and(|v| v == "install");
+        let ours = allow_drop && value.get::<String>().is_ok_and(|v| v == "install");
         if ours {
             // po zakończeniu przeciągania, bo ekran z ikoną zaraz zniknie
-            let go = install.clone();
+            let go = install_primary.clone();
             glib::idle_add_local_once(move || go());
         }
         ours
@@ -400,14 +460,18 @@ fn run_once(file: &str) -> std::io::Result<()> {
     std::process::Command::new(file).spawn().map(drop)
 }
 
-fn install(win: &Rc<Win>, kind: Kind, source: &str, name: &str, icon: Option<&str>) {
+fn install(win: &Rc<Win>, kind: Kind, source: &str, name: &str, icon: Option<&str>, alongside: Option<&str>) {
     if win.busy.get() {
         return;
     }
     let (fallback, icon) = (name.to_string(), icon.map(str::to_string));
     let title = format!("Instaluję {name}");
     let shown = icon.clone();
-    run_lpm(win, ops::install(kind, source), &title, shown.as_deref(), move |win, id, name, _| {
+    let args = match alongside {
+        Some(suffix) => ops::install_alongside(kind, source, suffix),
+        None => ops::install(kind, source),
+    };
+    run_lpm(win, args, &title, shown.as_deref(), move |win, id, name, _| {
         let name = if name.is_empty() { fallback } else { name };
         let record = ops::list().ok().and_then(|l| l.into_iter().find(|r| r.id == id));
         let mut text = "Znajdziesz go w menu programów.".to_string();

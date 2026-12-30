@@ -162,8 +162,118 @@ pub struct Plan {
     pub warning: Option<String>,
     /// Ikona wyjęta z pliku przez `lpm`.
     pub icon: Option<String>,
-    /// Starsza wersja, którą ta instalacja zastąpi.
+    /// Starsza/inna wersja, którą ta instalacja zastąpi.
     pub replaces: Option<String>,
+}
+
+/// Tryb instalacji wykryty na podstawie wersji z pliku i już zainstalowanej.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallMode {
+    Fresh,
+    Update { old: String, new: String },
+    Downgrade { old: String, new: String },
+    Same(String),
+}
+
+/// Wyciąga pierwszą sekwencję wersji (np. `1.2.10`) z nazwy pliku lub ciągu znaków.
+pub fn extract_version(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut dots = 0;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                if bytes[i] == b'.' {
+                    dots += 1;
+                }
+                i += 1;
+            }
+            let s = &text[start..i];
+            let s = s.trim_end_matches('.');
+            if dots >= 1 && s.chars().any(|c| c.is_ascii_digit()) {
+                return Some(s.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Porównuje wersje numerycznie po segmentach rozdzielonych kropką (`1.2.10 > 1.2.9`).
+pub fn cmp_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let parts = |s: &str| -> Vec<u64> {
+        s.split('.')
+            .map(|p| p.trim_start_matches('v').parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let (pa, pb) = (parts(a), parts(b));
+    let len = pa.len().max(pb.len());
+    for i in 0..len {
+        let va = pa.get(i).copied().unwrap_or(0);
+        let vb = pb.get(i).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => continue,
+            other => return other,
+        }
+    }
+    a.cmp(b)
+}
+
+/// Określa, czy plik jest nową instalacją, aktualizacją, downgrade'em czy tą samą wersją.
+pub fn classify_install(source_path: &str, replaces: Option<&str>) -> InstallMode {
+    let Some(old_raw) = replaces.filter(|s| !s.trim().is_empty()) else {
+        // Sprawdź, czy dokładnie ten sam plik jest już w rejestrze zainstalowanych.
+        let file_name = Path::new(source_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        if !file_name.is_empty() {
+            if let Ok(existing) = list() {
+                if existing.iter().any(|r| r.package.to_lowercase() == file_name || r.name.to_lowercase() == file_name) {
+                    let ver = extract_version(&file_name).unwrap_or_else(|| "ta sama".into());
+                    return InstallMode::Same(ver);
+                }
+            }
+        }
+        return InstallMode::Fresh;
+    };
+
+    let old_ver = extract_version(old_raw).unwrap_or_else(|| old_raw.to_string());
+    let new_ver = Path::new(source_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(extract_version);
+
+    match new_ver {
+        Some(new_v) => match cmp_versions(&new_v, &old_ver) {
+            std::cmp::Ordering::Greater => InstallMode::Update { old: old_ver, new: new_v },
+            std::cmp::Ordering::Less => InstallMode::Downgrade { old: old_ver, new: new_v },
+            std::cmp::Ordering::Equal => InstallMode::Same(new_v),
+        },
+        None => {
+            if old_raw.eq_ignore_ascii_case(Path::new(source_path).file_name().and_then(|s| s.to_str()).unwrap_or_default()) {
+                InstallMode::Same(old_ver)
+            } else {
+                InstallMode::Update { old: old_ver, new: "nowa".into() }
+            }
+        }
+    }
+}
+
+/// Zwraca argumenty `lpm` dla instalacji obok (`--as <nazwa>-<wersja>`).
+pub fn install_alongside(kind: Kind, path: &str, suffix: &str) -> Vec<String> {
+    let mut args = install(kind, path);
+    let base = Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app");
+    let alias = format!("{base}-{suffix}");
+    args.push("--as".into());
+    args.push(alias);
+    args
 }
 
 pub fn plan(path: &str) -> Result<Plan, String> {
