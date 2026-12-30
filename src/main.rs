@@ -4,7 +4,6 @@ mod dock;
 mod gui;
 mod ops;
 mod task;
-mod theme;
 
 use std::io::IsTerminal;
 use std::process::{Command, ExitCode};

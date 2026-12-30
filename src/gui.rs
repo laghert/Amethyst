@@ -1,21 +1,26 @@
-//! Okno Amethyst: Twoje aplikacje, instalacja z pliku i postęp.
+//! Okno Amethyst: instalacja pliku, postęp i lista tego, co zainstalowano z plików.
+//! Wygląd według CrystalOS/docs/design/calcite/STYL.md.
 
 use crate::dock;
 use crate::ops::{self, Kind, Message, Record};
-use crate::task::{Cancel, Event, TaskView, spawn};
-use crate::theme;
-use adw::prelude::*;
+use crate::task::{Cancel, Event, spawn};
+use calcite::dialog::{AlertDialog, ResponseAppearance};
+use calcite::ui::{self, Kind as Button};
+use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::process::ExitCode;
 use std::rc::Rc;
 
 const APP_ID: &str = "dev.crystalde.Amethyst";
-const AKSEL: &[u8] = include_bytes!("../data/aksel.png");
+const GEM: &[u8] = include_bytes!("../data/gem.svg");
+const FOLDER: &[u8] = include_bytes!("../data/folder.svg");
+const CSS: &str = include_str!("style.css");
 
 struct Win {
-    window: adw::ApplicationWindow,
-    view: adw::ToolbarView,
+    window: gtk::ApplicationWindow,
+    body: gtk::Box,
     back: gtk::Button,
+    accent: String,
     /// Trwające polecenie; zamknięcie okna je przerywa.
     cancel: std::cell::RefCell<Cancel>,
     busy: std::cell::Cell<bool>,
@@ -31,21 +36,55 @@ pub enum Open {
 }
 
 pub fn run(open: Open) -> ExitCode {
-    let app = adw::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
-    app.connect_startup(|_| theme::install());
+    let app = gtk::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    let theme = Rc::new(std::cell::OnceCell::new());
+    let loaded = theme.clone();
+    app.connect_startup(move |_| {
+        let Some(display) = gdk::Display::default() else { return };
+        let user = calcite::theme::user_theme();
+        calcite::theme::apply(&display, &user);
+        let css = gtk::CssProvider::new();
+        css.load_from_string(CSS);
+        gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        let _ = loaded.set(user.accent);
+    });
     app.connect_activate(move |app| {
-        let view = adw::ToolbarView::new();
-        let header = adw::HeaderBar::new();
-        let back = gtk::Button::builder().icon_name("go-previous-symbolic").tooltip_text("Wróć do aplikacji").visible(false).build();
-        header.pack_start(&back);
+        let window = gtk::ApplicationWindow::builder().application(app).title("Amethyst").css_classes(["cl-window"]).build();
+        // Sam plik dostaje szersze okno (ikona i folder obok siebie).
+        let (width, height) = if matches!(open, Open::File(_)) { (600, 500) } else { (460, 580) };
+        window.set_default_size(width, height);
+        window.set_titlebar(Some(&gtk::Box::builder().visible(false).build()));
+
+        let bar = ui::row(8);
+        bar.add_css_class("cl-toolbar");
+        bar.append(&gtk::WindowControls::new(gtk::PackType::Start));
+        let back = ui::icon_button("go-previous-symbolic", "Wróć");
+        back.set_visible(false);
+        bar.append(&back);
+        bar.append(&ui::spacer());
         let menu = gio::Menu::new();
         menu.append(Some("Zainstaluj z pliku…"), Some("win.open"));
         menu.append(Some("Pakiet z AUR…"), Some("win.aur"));
         menu.append(Some("Aktualizuj programy"), Some("win.update"));
-        header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").tooltip_text("Więcej").menu_model(&menu).primary(true).build());
-        view.add_top_bar(&header);
-        let window = adw::ApplicationWindow::builder().application(app).title("Amethyst").default_width(480).default_height(640).width_request(360).height_request(320).content(&view).build();
-        let win = Rc::new(Win { window, view, back, cancel: Default::default(), busy: Default::default(), screen: Default::default() });
+        bar.append(&gtk::MenuButton::builder().icon_name("view-more-symbolic").tooltip_text("Więcej").menu_model(&menu).primary(true).css_classes(["cl-icon"]).build());
+        let handle = gtk::WindowHandle::new();
+        handle.set_child(Some(&bar));
+        let body = ui::column(0);
+        body.set_vexpand(true);
+        let all = ui::column(0);
+        all.append(&handle);
+        all.append(&body);
+        window.set_child(Some(&all));
+
+        let win = Rc::new(Win {
+            window,
+            body,
+            back,
+            accent: theme.get().cloned().unwrap_or_else(|| calcite::theme::DEFAULT_ACCENT.into()),
+            cancel: Default::default(),
+            busy: Default::default(),
+            screen: Default::default(),
+        });
         actions(&win);
         drop_files(&win);
         let w = win.clone();
@@ -55,21 +94,25 @@ pub fn run(open: Open) -> ExitCode {
             if !w.busy.get() {
                 return glib::Propagation::Proceed;
             }
-            let dialog = adw::AlertDialog::new(Some("Przerwać instalację?"), Some("Trwa praca. Zamknięcie okna ją przerwie."));
-            dialog.add_responses(&[("no", "Zostaw"), ("yes", "Przerwij i zamknij")]);
-            dialog.set_response_appearance("yes", adw::ResponseAppearance::Destructive);
+            let dialog = AlertDialog::builder().heading("Przerwać instalację?").body("Trwa praca. Zamknięcie okna ją przerwie.").build();
+            dialog.add_response("no", "Zostaw");
+            dialog.add_response("yes", "Przerwij");
+            dialog.set_response_appearance("yes", ResponseAppearance::Destructive);
             let win = w.clone();
-            dialog.connect_response(Some("yes"), move |_, _| {
-                win.busy.set(false);
-                win.cancel.borrow().cancel();
-                win.window.close();
+            dialog.connect_response(None, move |_, response| {
+                if response == "yes" {
+                    win.busy.set(false);
+                    win.cancel.borrow().cancel();
+                    win.window.close();
+                }
             });
             dialog.present(Some(&w.window));
             glib::Propagation::Stop
         });
         match &open {
             Open::File(f) => confirm(&win, f),
-            _ => home(&win),
+            Open::Uninstall(_) => installed(&win),
+            Open::List => home(&win),
         }
         win.window.present();
         if let Open::Uninstall(id) = &open {
@@ -79,60 +122,124 @@ pub fn run(open: Open) -> ExitCode {
     if app.run_with_args::<String>(&[]) == glib::ExitCode::SUCCESS { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-
-fn page(content: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
-    let clamp = adw::Clamp::builder().maximum_size(560).child(content).margin_top(8).margin_bottom(20).margin_start(16).margin_end(16).build();
-    gtk::ScrolledWindow::builder().child(&clamp).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build()
-}
-
-/// Pokazuje ekran i zwraca jego numer.
-fn show(win: &Win, content: &impl IsA<gtk::Widget>, back: bool) -> u32 {
+/// Pokazuje ekran (treść i ewentualna stopka) i zwraca jego numer.
+fn show(win: &Win, content: &gtk::Box, footer: Option<&gtk::Box>, back: bool) -> u32 {
     win.back.set_visible(back);
-    win.view.set_content(Some(content));
+    while let Some(child) = win.body.first_child() {
+        win.body.remove(&child);
+    }
+    content.add_css_class("am-body");
+    let scroll = gtk::ScrolledWindow::builder().child(content).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build();
+    win.body.append(&scroll);
+    if let Some(footer) = footer {
+        footer.add_css_class("cl-footer");
+        win.body.append(footer);
+    }
     win.screen.set(win.screen.get() + 1);
     win.screen.get()
 }
 
 fn centered() -> gtk::Box {
-    gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).valign(gtk::Align::Center).vexpand(true).build()
-}
-
-fn label(text: &str, class: &str) -> gtk::Label {
-    gtk::Label::builder().label(text).wrap(true).justify(gtk::Justification::Center).css_classes([class]).build()
-}
-
-fn pill(text: &str, class: &str) -> gtk::Button {
-    let button = gtk::Button::builder().label(text).halign(gtk::Align::Center).css_classes(["pill"]).build();
-    if !class.is_empty() {
-        button.add_css_class(class);
-    }
-    button
-}
-
-/// Aksel ze znaczkiem, tytuł i jedno zdanie.
-fn hero(icon: &str, class: &str, title: &str, text: &str) -> gtk::Box {
-    let b = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).css_classes(["am-hero"]).build();
-    let overlay = gtk::Overlay::builder().halign(gtk::Align::Center).build();
-    let aksel = gtk::Image::builder().pixel_size(140).build();
-    if let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_static(AKSEL)) {
-        aksel.set_paintable(Some(&texture));
-    }
-    overlay.set_child(Some(&aksel));
-    let badge = gtk::Image::builder().icon_name(icon).css_classes(["am-badge"]).halign(gtk::Align::End).valign(gtk::Align::End).build();
-    if !class.is_empty() {
-        badge.add_css_class(class);
-    }
-    overlay.add_overlay(&badge);
-    b.append(&overlay);
-    b.append(&label(title, "title-1"));
-    b.append(&label(text, "dim-label"));
+    let b = ui::column(8);
+    b.set_valign(gtk::Align::Center);
+    b.set_vexpand(true);
     b
 }
 
-fn message(win: &Win, title: &str, text: &str) {
+fn label(text: &str, class: &str) -> gtk::Label {
+    gtk::Label::builder().label(text).wrap(true).max_width_chars(46).justify(gtk::Justification::Center).css_classes([class]).build()
+}
+
+fn picture(svg: &'static [u8], width: i32, height: i32) -> gtk::Image {
+    let image = gtk::Image::builder().pixel_size(width.max(height)).halign(gtk::Align::Center).build();
+    if let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_static(svg)) {
+        image.set_paintable(Some(&texture));
+    }
+    image
+}
+
+/// Ikona programu z pliku albo z motywu.
+fn app_icon(path: Option<&str>, size: i32) -> gtk::Image {
+    let image = gtk::Image::builder().icon_name("application-x-executable").pixel_size(size).halign(gtk::Align::Center).build();
+    if let Some(path) = path {
+        image.set_from_file(Some(path));
+    }
+    image
+}
+
+/// Stopka z przyciskami po prawej.
+fn footer(left: Option<&gtk::Widget>, buttons: &[&gtk::Button]) -> gtk::Box {
+    let f = ui::row(8);
+    if let Some(left) = left {
+        f.append(left);
+    }
+    f.append(&ui::spacer());
+    for button in buttons {
+        f.append(*button);
+    }
+    f
+}
+
+fn close_button(win: &Rc<Win>, text: &str) -> gtk::Button {
+    let button = ui::button(text, Button::Tonal);
+    let w = win.clone();
+    button.connect_clicked(move |_| w.window.close());
+    button
+}
+
+/// Coś poszło nie tak: znak, tytuł, jedno zdanie i ewentualnie dziennik.
+fn failure(win: &Rc<Win>, title: &str, text: &str, log: Option<&gtk::Widget>) {
     let body = centered();
-    body.append(&hero("dialog-warning-symbolic", "warn", title, text));
-    show(win, &page(&body), true);
+    let mark = gtk::Image::builder().icon_name("dialog-warning-symbolic").pixel_size(40).halign(gtk::Align::Center).css_classes(["am-warn"]).build();
+    body.append(&mark);
+    body.append(&label(title, "cl-heading"));
+    body.append(&label(text, "cl-body"));
+    if let Some(log) = log {
+        body.append(log);
+    }
+    let other = ui::button("Wybierz inny plik", Button::Primary);
+    other.set_action_name(Some("win.open"));
+    show(win, &body, Some(&footer(None, &[&close_button(win, "Zamknij"), &other])), true);
+}
+
+fn message(win: &Rc<Win>, title: &str, text: &str) {
+    failure(win, title, text, None);
+}
+
+/// Ekran startowy: miejsce na plik i przejście do listy.
+fn home(win: &Rc<Win>) {
+    let drop = centered();
+    drop.add_css_class("am-drop");
+    drop.append(&picture(GEM, 104, 104));
+    let title = label("Zainstaluj program z pliku", "cl-heading");
+    title.set_margin_top(14);
+    drop.append(&title);
+    drop.append(&label("Upuść plik w tym oknie\nalbo otwórz go dwuklikiem w Plikach.", "cl-body"));
+    let choose = ui::button("Wybierz plik…", Button::Primary);
+    choose.set_halign(gtk::Align::Center);
+    choose.set_margin_top(14);
+    choose.set_action_name(Some("win.open"));
+    drop.append(&choose);
+    let chips = ui::row(6);
+    chips.set_halign(gtk::Align::Center);
+    chips.set_margin_top(20);
+    for name in ["AppImage", "Flatpak", "deb", "rpm", "exe"] {
+        let chip = label(name, "cl-dim");
+        chip.add_css_class("am-chip");
+        chips.append(&chip);
+    }
+    drop.append(&chips);
+
+    let group = ui::group();
+    let tile = ui::tile("view-grid-symbolic", "violet", 30);
+    let link = ui::link(Some(tile.upcast_ref()), "Zainstalowane z plików", "Zobacz i odinstaluj");
+    let w = win.clone();
+    link.connect_clicked(move |_| installed(&w));
+    ui::push(&group, &link);
+    let body = ui::column(12);
+    body.append(&drop);
+    body.append(&group);
+    show(win, &body, None, false);
 }
 
 /// Gdy `lpm` nie ma nic do dodania o tym rodzaju.
@@ -160,9 +267,9 @@ fn confirm_kind(win: &Rc<Win>, kind: Kind, source: String) {
         return;
     }
     let body = centered();
-    body.append(&adw::Spinner::builder().width_request(48).height_request(48).build());
-    body.append(&label("Sprawdzam plik…", "title-3"));
-    let screen = show(win, &body, true);
+    body.append(&gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).halign(gtk::Align::Center).build());
+    body.append(&label("Sprawdzam plik…", "cl-section"));
+    let screen = show(win, &body, None, true);
     let win = win.clone();
     glib::spawn_future_local(async move {
         let file = source.clone();
@@ -178,81 +285,100 @@ fn confirm_kind(win: &Rc<Win>, kind: Kind, source: String) {
     });
 }
 
-fn big_icon(icon: &str, name: &str) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    b.append(&gtk::Image::builder().icon_name(icon).pixel_size(80).build());
-    b.append(&gtk::Label::builder().label(name).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(14).build());
-    b
-}
-
-/// „Przeciągnij do Aplikacji” albo jeden przycisk.
+/// Ikona po lewej, „Aplikacje” po prawej. Przeciągnięcie i przycisk robią to samo.
 fn offer(win: &Rc<Win>, kind: Kind, source: String, plan: ops::Plan) {
     let info = plan.description;
     let name = info.as_deref().and_then(|i| i.lines().next()).map_or_else(
         || std::path::Path::new(&source).file_stem().map_or_else(|| source.clone(), |n| n.to_string_lossy().into_owned()),
         str::to_string,
     );
-    let body = centered();
-    let title = if plan.replaces.is_some() { format!("Zastąpić zainstalowaną wersję {name}?") } else { format!("Zainstalować {name}?") };
-    body.append(&label(&title, "title-2"));
-    let hint = plan.replaces.as_ref().map_or_else(|| "Przeciągnij ikonę do Aplikacji".to_string(), |old| format!("Obecna ({old}) trafi do kosza."));
-    body.append(&label(&hint, "dim-label"));
-
-    let drag = gtk::Box::builder().spacing(18).halign(gtk::Align::Center).margin_top(18).margin_bottom(18).build();
-    let app = big_icon("application-x-executable", &name);
-    if let (Some(path), Some(image)) = (&plan.icon, app.first_child().and_downcast::<gtk::Image>()) {
-        image.set_from_file(Some(path));
+    let mut facts = vec![kind.label().to_string()];
+    if let Ok(m) = std::fs::metadata(&source) {
+        facts.push(glib::format_size(m.len()).to_string());
     }
-    let drag_source = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
-    drag_source.connect_prepare(|_, _, _| Some(gdk::ContentProvider::for_value(&"install".to_value())));
-    let picture = app.downgrade();
-    drag_source.connect_drag_begin(move |s, _| {
-        if let Some(widget) = picture.upgrade() {
-            s.set_icon(Some(&gtk::WidgetPaintable::new(Some(&widget))), 40, 40);
+    let body = centered();
+    body.append(&label(&name, "cl-heading"));
+    body.append(&label(&facts.join(" · "), "cl-dim"));
+
+    let slot = |image: &gtk::Image, text: &str| {
+        let b = ui::column(10);
+        b.add_css_class("am-slot");
+        b.set_size_request(150, -1);
+        image.set_size_request(128, 108);
+        b.append(image);
+        let l = gtk::Label::builder().label(text).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(16).css_classes(["cl-name"]).build();
+        b.append(&l);
+        b
+    };
+    let icon = app_icon(plan.icon.as_deref(), 104);
+    let app = slot(&icon, &name);
+    app.add_css_class("am-source");
+    app.set_cursor_from_name(Some("grab"));
+    let drag = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
+    drag.connect_prepare(|_, _, _| Some(gdk::ContentProvider::for_value(&"install".to_value())));
+    let (picture_of, whole) = (icon.downgrade(), app.downgrade());
+    drag.connect_drag_begin(move |s, _| {
+        if let Some(widget) = picture_of.upgrade() {
+            // zatrzymany obraz: oryginał za chwilę przygaśnie
+            let paintable = gtk::WidgetPaintable::new(Some(&widget)).current_image();
+            s.set_icon(Some(&paintable), 64, 54);
+        }
+        if let Some(app) = whole.upgrade() {
+            app.add_css_class("dragging");
         }
     });
-    app.add_controller(drag_source);
-    let folder = big_icon("folder", "Aplikacje");
-    folder.add_css_class("am-target");
-    drag.append(&app);
-    drag.append(&label("⟶", "am-arrow"));
-    drag.append(&folder);
-    body.append(&drag);
-
-    let button = pill(if plan.replaces.is_some() { "Zastąp" } else { "Zainstaluj" }, "suggested-action");
-    body.append(&button);
-    if kind == Kind::AppImage {
-        let once = pill("Uruchom bez instalowania", "flat");
-        body.append(&once);
-        let (w, file) = (win.clone(), source.clone());
-        once.connect_clicked(move |_| match run_once(&file) {
-            Ok(()) => w.window.close(),
-            Err(e) => message(&w, "Nie udało się uruchomić", &e.to_string()),
-        });
-    }
-    body.append(&label(plan.warning.as_deref().unwrap_or(warning(kind)), "dim-label"));
-    let mut details = kind.label().to_string();
-    if let Some(summary) = info.as_deref().and_then(|i| i.lines().nth(1)) {
-        details = format!("{summary}\n{details}");
-    }
-    if kind != Kind::Aur {
-        details = format!("{details}\n{source}");
-        if let Ok(m) = std::fs::metadata(&source) {
-            details = format!("{details}\n{}", glib::format_size(m.len()));
+    let whole = app.downgrade();
+    drag.connect_drag_end(move |_, _, _| {
+        if let Some(app) = whole.upgrade() {
+            app.remove_css_class("dragging");
         }
+    });
+    app.add_controller(drag);
+
+    let folder = slot(&picture(FOLDER, 128, 108), "Aplikacje");
+    folder.add_css_class("am-target");
+    let arrows = ui::row(2);
+    arrows.set_valign(gtk::Align::Center);
+    for class in ["first", "second", "third"] {
+        let arrow = gtk::Image::from_icon_name("go-next-symbolic");
+        arrow.set_css_classes(&["am-arrow", class]);
+        arrows.append(&arrow);
     }
-    let text = gtk::Label::builder().label(details).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).selectable(true).xalign(0.0).css_classes(["dim-label"]).build();
-    body.append(&gtk::Expander::builder().label("Szczegóły").child(&text).build());
-    show(win, &page(&body), true);
+    let stage = ui::row(20);
+    stage.set_halign(gtk::Align::Center);
+    stage.set_margin_top(24);
+    stage.set_margin_bottom(20);
+    stage.append(&app);
+    stage.append(&arrows);
+    stage.append(&folder);
+    body.append(&stage);
+
+    let hint = plan.replaces.as_ref().map_or_else(
+        || "Przeciągnij ikonę do Aplikacji, żeby zainstalować".to_string(),
+        |old| format!("Przeciągnij do Aplikacji. Obecna wersja ({old}) trafi do kosza."),
+    );
+    body.append(&label(&hint, "cl-body"));
+    body.append(&label(plan.warning.as_deref().unwrap_or(warning(kind)), "cl-small"));
+
+    let install = {
+        let (win, name, source) = (win.clone(), name.clone(), source.clone());
+        Rc::new(move || install(&win, kind, &source, &name, plan.icon.as_deref()))
+    };
+    let button = ui::button(if plan.replaces.is_some() { "Zastąp" } else { "Zainstaluj" }, Button::Primary);
+    let go = install.clone();
+    button.connect_clicked(move |_| go());
+    let cancel = close_button(win, "Anuluj");
+    let once = ui::button("Uruchom raz", Button::Ghost);
+    let (w, file) = (win.clone(), source.clone());
+    once.connect_clicked(move |_| match run_once(&file) {
+        Ok(()) => w.window.close(),
+        Err(e) => message(&w, "Nie udało się uruchomić", &e.to_string()),
+    });
+    let left = (kind == Kind::AppImage).then(|| once.upcast_ref::<gtk::Widget>());
+    show(win, &body, Some(&footer(left, &[&cancel, &button])), true);
     win.window.set_default_widget(Some(&button));
     button.grab_focus();
 
-    let install = {
-        let (win, name) = (win.clone(), name.clone());
-        Rc::new(move || install(&win, kind, &source, &name))
-    };
-    let go = install.clone();
-    button.connect_clicked(move |_| go());
     let target = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
     target.connect_drop(move |_, value, _, _| {
         let ours = value.get::<String>().is_ok_and(|v| v == "install");
@@ -274,93 +400,156 @@ fn run_once(file: &str) -> std::io::Result<()> {
     std::process::Command::new(file).spawn().map(drop)
 }
 
-fn install(win: &Rc<Win>, kind: Kind, source: &str, name: &str) {
+fn install(win: &Rc<Win>, kind: Kind, source: &str, name: &str, icon: Option<&str>) {
     if win.busy.get() {
         return;
     }
-    let fallback = name.to_string();
-    run_lpm(win, ops::install(kind, source), move |win, id, name, _| {
+    let (fallback, icon) = (name.to_string(), icon.map(str::to_string));
+    let title = format!("Instaluję {name}");
+    let shown = icon.clone();
+    run_lpm(win, ops::install(kind, source), &title, shown.as_deref(), move |win, id, name, _| {
         let name = if name.is_empty() { fallback } else { name };
         let record = ops::list().ok().and_then(|l| l.into_iter().find(|r| r.id == id));
-        let mut text = format!("{name} jest w Aplikacjach.");
+        let mut text = "Znajdziesz go w menu programów.".to_string();
         if let Some(r) = record.as_ref().filter(|r| !r.commands.is_empty()) {
-            text = format!("{name} działa w terminalu: {}", r.commands);
+            text = format!("Działa w terminalu: {}", r.commands);
         }
-        finished_page(win, "Gotowe!", &text, record.and_then(|r| r.desktop));
+        finished_page(win, &format!("{name} jest gotowy"), &text, record.and_then(|r| r.desktop), icon.as_deref());
     });
 }
 
-fn finished_page(win: &Rc<Win>, title: &str, text: &str, desktop: Option<String>) {
+fn finished_page(win: &Rc<Win>, title: &str, text: &str, desktop: Option<String>, icon: Option<&str>) {
     let body = centered();
-    let card = hero("object-select-symbolic", "", title, text);
-    if let Some(id) = desktop.filter(|id| gio_app(id).is_some()) {
-        let open = pill("Otwórz", "suggested-action");
-        let (w, app) = (win.clone(), id.clone());
-        open.connect_clicked(move |_| {
-            launch(&app);
-            w.window.close();
-        });
-        card.append(&open);
-        if dock::can_pin(&dock::config(), &id) {
-            let pin = pill("Dodaj do docka", "flat");
-            pin.connect_clicked(move |b| match dock::pin(&dock::config(), &id) {
-                Ok(()) => {
-                    b.set_label("Dodano do docka");
-                    b.set_sensitive(false);
-                }
-                Err(e) => b.set_label(&format!("Nie udało się: {e}")),
-            });
-            card.append(&pin);
+    let app = desktop.as_deref().and_then(gio_app);
+    let image = app_icon(icon, 104);
+    if icon.is_none() {
+        match app.as_ref().and_then(|a| a.icon()) {
+            Some(i) => image.set_from_gicon(&i),
+            None => image.set_icon_name(Some("object-select-symbolic")),
         }
     }
-    body.append(&card);
-    show(win, &page(&body), true);
+    let mark = gtk::Overlay::builder().halign(gtk::Align::Center).build();
+    mark.set_child(Some(&image));
+    mark.add_overlay(&gtk::Image::builder().icon_name("object-select-symbolic").halign(gtk::Align::End).valign(gtk::Align::End).css_classes(["am-badge"]).build());
+    body.append(&mark);
+    let heading = label(title, "cl-heading");
+    heading.set_margin_top(10);
+    body.append(&heading);
+    body.append(&label(text, "cl-body"));
+
+    let mut buttons = vec![close_button(win, "Zamknij")];
+    if let Some(id) = desktop.filter(|_| app.is_some()) {
+        if dock::can_pin(&dock::config(), &id) {
+            let switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
+            let group = ui::group();
+            group.set_margin_top(14);
+            let row = ui::item(None, "Przypnij do docka", "", Some(switch.upcast_ref()));
+            ui::push(&group, &row);
+            body.append(&group);
+            let pin = id.clone();
+            // przypięcie jest od razu; odpiąć można z docka
+            switch.connect_active_notify(move |s| {
+                if !s.is_active() || !s.is_sensitive() {
+                    return;
+                }
+                if let Err(e) = dock::pin(&dock::config(), &pin) {
+                    s.set_active(false);
+                    s.set_tooltip_text(Some(&format!("Nie udało się: {e}")));
+                } else {
+                    s.set_sensitive(false);
+                }
+            });
+        }
+        let open = ui::button("Otwórz", Button::Primary);
+        let w = win.clone();
+        open.connect_clicked(move |_| {
+            launch(&id);
+            w.window.close();
+        });
+        buttons.push(open);
+    }
+    let buttons: Vec<&gtk::Button> = buttons.iter().collect();
+    show(win, &body, Some(&footer(None, &buttons)), true);
 }
 
 type Done = Box<dyn FnOnce(&Rc<Win>, String, String, bool)>;
 
-fn run_lpm(win: &Rc<Win>, argv: Vec<String>, done: impl FnOnce(&Rc<Win>, String, String, bool) + 'static) {
+/// Dziennik schowany pod „Szczegóły”.
+fn log_view() -> (gtk::Expander, gtk::TextBuffer) {
+    let view = gtk::TextView::builder().editable(false).monospace(true).wrap_mode(gtk::WrapMode::WordChar).css_classes(["am-log"]).build();
+    let scroll = gtk::ScrolledWindow::builder().child(&view).min_content_height(120).min_content_width(320).build();
+    scroll.add_css_class("cl-card");
+    let details = gtk::Expander::builder().label("Szczegóły").child(&scroll).halign(gtk::Align::Center).margin_top(12).build();
+    (details, view.buffer())
+}
+
+fn append(buffer: &gtk::TextBuffer, line: &str) {
+    let mut end = buffer.end_iter();
+    buffer.insert(&mut end, line);
+    buffer.insert(&mut end, "\n");
+    // Dziennik nie rośnie bez końca.
+    if buffer.line_count() > 2000 {
+        let mut start = buffer.start_iter();
+        if let Some(mut cut) = buffer.iter_at_line(500) {
+            buffer.delete(&mut start, &mut cut);
+        }
+    }
+}
+
+fn run_lpm(win: &Rc<Win>, argv: Vec<String>, title: &str, icon: Option<&str>, done: impl FnOnce(&Rc<Win>, String, String, bool) + 'static) {
     let done: Done = Box::new(done);
-    let progress = TaskView::new();
     let cancel = Cancel::default();
     win.cancel.replace(cancel.clone());
     win.busy.set(true);
-    let close = pill("Przerwij", "");
-    progress.root.append(&close);
-    show(win, &page(&progress.root), false);
+
+    let body = centered();
+    let ring = calcite::ring::Ring::new(164, &win.accent, &app_icon(icon, 96));
+    body.append(&ring.root);
+    let heading = label(title, "cl-heading");
+    heading.set_margin_top(14);
+    body.append(&heading);
+    let step = label("Przygotowuję…", "cl-body");
+    body.append(&step);
+    let (details, log) = log_view();
+    body.append(&details);
+    let stop = ui::button("Anuluj", Button::Tonal);
     let (c, w) = (cancel.clone(), win.clone());
-    // Po błędzie ten sam przycisk wraca do aplikacji.
-    close.connect_clicked(move |_| {
+    stop.connect_clicked(move |_| {
         c.cancel();
         w.busy.set(false);
         home(&w);
     });
+    let bottom = ui::row(0);
+    stop.set_hexpand(true);
+    stop.set_halign(gtk::Align::Center);
+    bottom.append(&stop);
+    show(win, &body, Some(&bottom), false);
+
     let win = win.clone();
     glib::spawn_future_local(async move {
-        progress.set_step("Przygotowuję…", 0.0);
         let screen = win.screen.get();
         let rx = spawn(&argv, None, &cancel);
         let (mut result, mut error) = (None, None);
-        let (mut title, mut fraction) = (String::new(), 0.0);
+        let mut at = String::new();
         while let Ok(ev) = rx.recv().await {
             match ev {
                 Event::Line(l) => match ops::message(&l) {
                     Message::Step { title: t, index, total } => {
-                        fraction = index.saturating_sub(1) as f64 / total.max(1) as f64;
-                        progress.set_step(&t, fraction);
-                        title = t;
+                        ring.set_fraction(index.saturating_sub(1) as f64 / total.max(1) as f64);
+                        step.set_text(&t);
+                        at = t;
                     }
-                    Message::Log(l) => progress.log(&l),
+                    Message::Log(l) => append(&log, &l),
                     Message::Done { id, name, kept } => result = Some((id, name, kept)),
                     Message::Failed(e) => {
-                        progress.log(&e);
+                        append(&log, &e);
                         error = Some(e);
                     }
                 },
                 Event::Exit(ok) => {
                     // kod 3: aktualizacja pominęła zepsutą wersję, to nie jest błąd programów
                     if !ok && error.is_none() {
-                        error = Some(format!("Nie udało się: {title}"));
+                        error = Some(format!("Nie udało się: {at}"));
                     }
                     break;
                 }
@@ -371,10 +560,9 @@ fn run_lpm(win: &Rc<Win>, argv: Vec<String>, done: impl FnOnce(&Rc<Win>, String,
             return;
         }
         if let Some(e) = error {
-            progress.set_step(&e, fraction);
-            progress.expand();
             finished(&win, &e);
-            close.set_label("Wróć do aplikacji");
+            body.remove(&details);
+            failure(&win, "Nie udało się", &e, Some(details.upcast_ref()));
         } else {
             let (id, name, kept) = result.unwrap_or_default();
             finished(&win, "Gotowe");
@@ -422,7 +610,9 @@ fn actions(win: &Rc<Win>) {
     };
     add("open", choose_file);
     add("aur", ask_aur);
-    add("update", |win| run_lpm(win, ops::update(), |win, _, _, _| finished_page(win, "Gotowe!", "Programy są aktualne.", None)));
+    add("update", |win| {
+        run_lpm(win, ops::update(), "Aktualizuję programy", None, |win, _, _, _| finished_page(win, "Gotowe", "Programy są aktualne.", None, None))
+    });
 }
 
 fn choose_file(win: &Rc<Win>) {
@@ -442,13 +632,18 @@ fn choose_file(win: &Rc<Win>) {
 }
 
 fn ask_aur(win: &Rc<Win>) {
-    let entry = gtk::Entry::builder().placeholder_text("Nazwa pakietu").activates_default(true).build();
-    let dialog = adw::AlertDialog::new(Some("Pakiet z AUR"), Some("Dla zaawansowanych."));
+    let entry = gtk::Entry::builder().placeholder_text("Nazwa pakietu").activates_default(true).css_classes(["cl-field"]).build();
+    let dialog = AlertDialog::builder().heading("Pakiet z AUR").body("Dla zaawansowanych.").build();
     dialog.set_extra_child(Some(&entry));
-    dialog.add_responses(&[("no", "Anuluj"), ("yes", "Dalej")]);
+    dialog.add_response("no", "Anuluj");
+    dialog.add_response("yes", "Dalej");
+    dialog.set_response_appearance("yes", ResponseAppearance::Suggested);
     dialog.set_default_response(Some("yes"));
     let w = win.clone();
-    dialog.connect_response(Some("yes"), move |_, _| {
+    dialog.connect_response(None, move |_, response| {
+        if response != "yes" {
+            return;
+        }
         let name = entry.text().trim().to_string();
         if ops::valid_aur_name(&name) {
             confirm_kind(&w, Kind::Aur, name);
@@ -473,50 +668,6 @@ fn drop_files(win: &Rc<Win>) {
     win.window.add_controller(target);
 }
 
-/// Kafelek na siatce: nazwa, po której się szuka, siedzi w nazwie widżetu.
-fn tile(icon: &gtk::Image, name: &str) -> gtk::Box {
-    let b = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).css_classes(["am-app"]).build();
-    icon.set_pixel_size(52);
-    b.append(icon);
-    b.append(&gtk::Label::builder().label(name).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(10).width_chars(10).build());
-    b.set_tooltip_text(Some(name));
-    b.set_widget_name(&name.to_lowercase());
-    b
-}
-
-/// Prawy przycisk (albo przytrzymanie) daje „Odinstaluj”.
-fn menu_on(win: &Rc<Win>, tile: &gtk::Box, id: String) {
-    let open = {
-        let (win, tile) = (win.clone(), tile.downgrade());
-        Rc::new(move || {
-            let Some(tile) = tile.upgrade() else { return };
-            let popover = gtk::Popover::new();
-            let remove = gtk::Button::builder().label("Odinstaluj…").css_classes(["flat"]).build();
-            popover.set_child(Some(&remove));
-            popover.set_parent(&tile);
-            popover.connect_closed(|p| {
-                let p = p.clone();
-                glib::idle_add_local_once(move || p.unparent());
-            });
-            let (win, id, p) = (win.clone(), id.clone(), popover.downgrade());
-            remove.connect_clicked(move |_| {
-                if let Some(p) = p.upgrade() {
-                    p.popdown();
-                }
-                uninstall(&win, id.clone());
-            });
-            popover.popup();
-        })
-    };
-    let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
-    let o = open.clone();
-    click.connect_pressed(move |_, _, _, _| o());
-    tile.add_controller(click);
-    let hold = gtk::GestureLongPress::new();
-    hold.connect_pressed(move |_, _, _| open());
-    tile.add_controller(hold);
-}
-
 /// Sprawdza w tle, czym jest wpis z menu, i pyta o odinstalowanie.
 fn uninstall(win: &Rc<Win>, id: String) {
     let win = win.clone();
@@ -524,7 +675,7 @@ fn uninstall(win: &Rc<Win>, id: String) {
         match gio::spawn_blocking(move || ops::installed(&id)).await {
             Ok(Some(rec)) => ask_remove(&win, rec),
             _ => {
-                let dialog = adw::AlertDialog::new(Some("Tego nie odinstaluję"), Some("To część systemu albo program spoza Amethyst i Flatpaka."));
+                let dialog = AlertDialog::builder().heading("Tego nie odinstaluję").body("To część systemu albo program spoza Amethyst i Flatpaka.").build();
                 dialog.add_response("ok", "OK");
                 dialog.present(Some(&win.window));
             }
@@ -532,91 +683,61 @@ fn uninstall(win: &Rc<Win>, id: String) {
     });
 }
 
-/// Siatka aplikacji. Czyta tylko menu programów, więc jest od razu; `lpm` dopowiada w tle.
-fn home(win: &Rc<Win>) {
-    let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_start(14).margin_end(14).margin_bottom(14).build();
-    let search = gtk::SearchEntry::builder().placeholder_text("Szukaj aplikacji").build();
-    body.append(&search);
-
-    let grid = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).homogeneous(true).min_children_per_line(3).max_children_per_line(6).valign(gtk::Align::Start).activate_on_single_click(true).build();
-    body.append(&gtk::ScrolledWindow::builder().child(&grid).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build());
-
-    let drop = gtk::Button::builder().css_classes(["crystal-drop", "am-drop", "flat"]).build();
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    text.append(&label("Upuść tu plik, żeby zainstalować", "heading"));
-    text.append(&label("albo kliknij i wybierz", "dim-label"));
-    drop.set_child(Some(&text));
-    drop.set_action_name(Some("win.open"));
-    body.append(&drop);
-
-    let query = search.clone();
-    grid.set_filter_func(move |child| child.child().is_some_and(|c| c.widget_name().contains(query.text().trim().to_lowercase().as_str())));
-    let g = grid.clone();
-    search.connect_search_changed(move |_| g.invalidate_filter());
-    grid.connect_child_activated(|_, child| {
-        if let Some(tile) = child.child() {
-            // kafelek sam pamięta, co ma zrobić
-            let _ = tile.activate_action("tile.open", None);
-        }
-    });
-
-    let screen = show(win, &adw::Clamp::builder().maximum_size(720).child(&body).build(), false);
+/// Tylko to, co zainstalowano przez `lpm`; reszta programów jest w menu i w Sklepie.
+fn installed(win: &Rc<Win>) {
+    let body = ui::column(4);
+    body.append(&ui::label("Zainstalowane z plików", "cl-heading"));
+    body.append(&ui::label("Programy ze Sklepu są w Sklepie.", "cl-body"));
+    let holder = ui::column(0);
+    holder.set_margin_top(14);
+    holder.set_vexpand(true);
+    holder.append(&gtk::Spinner::builder().spinning(true).halign(gtk::Align::Center).build());
+    body.append(&holder);
+    let screen = show(win, &body, None, true);
     let win = win.clone();
-    // Najpierw okno na ekranie, potem ikony.
-    glib::idle_add_local_once(move || fill(&win, &grid, screen));
-}
-
-fn on_open(tile: &gtk::Box, open: impl Fn() + 'static) {
-    let group = gio::SimpleActionGroup::new();
-    let action = gio::SimpleAction::new("open", None);
-    action.connect_activate(move |_, _| open());
-    group.add_action(&action);
-    tile.insert_action_group("tile", Some(&group));
-}
-
-fn fill(win: &Rc<Win>, grid: &gtk::FlowBox, screen: u32) {
-    let mut apps: Vec<gio::AppInfo> = gio::AppInfo::all().into_iter().filter(|a| a.should_show() && a.id().is_none_or(|i| !i.starts_with(APP_ID))).collect();
-    apps.sort_by_key(|a| a.display_name().to_lowercase());
-    let theme = gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
-    for app in apps {
-        let Some(id) = app.id().map(|i| i.to_string()) else { continue };
-        let icon = gtk::Image::from_icon_name("application-x-executable");
-        // ikona, której nie ma w motywie, zostaje zwykłą ikoną programu, a nie pustą kartką
-        if let Some(i) = app.icon().filter(|i| theme.as_ref().is_none_or(|t| t.has_gicon(i))) {
-            icon.set_from_gicon(&i);
-        }
-        let item = tile(&icon, &app.display_name());
-        let (w, open) = (win.clone(), id.clone());
-        on_open(&item, move || {
-            launch(&open);
-            w.window.close();
-        });
-        menu_on(win, &item, id);
-        grid.append(&item);
-    }
-    // Programy bez wpisu w menu (tylko polecenia w terminalu) zna wyłącznie `lpm`.
-    let (win, grid) = (win.clone(), grid.clone());
     glib::spawn_future_local(async move {
-        let Ok(Ok(records)) = gio::spawn_blocking(ops::list).await else { return };
+        let records = gio::spawn_blocking(ops::list).await;
         if win.screen.get() != screen {
             return;
         }
-        for rec in records.into_iter().filter(|r| r.desktop.is_none()) {
-            let item = tile(&gtk::Image::from_icon_name("utilities-terminal"), &rec.name);
-            let w = win.clone();
-            on_open(&item, move || terminal_program(&w, rec.clone()));
-            grid.append(&item);
+        while let Some(child) = holder.first_child() {
+            holder.remove(&child);
+        }
+        match records {
+            Ok(Ok(records)) if records.is_empty() => {
+                holder.append(&ui::empty_state("view-grid-symbolic", "Nic tu jeszcze nie ma", "Programy zainstalowane z plików pojawią się na tej liście."));
+            }
+            Ok(Ok(records)) => {
+                let group = ui::group();
+                for rec in records {
+                    ui::push(&group, &record_row(&win, rec));
+                }
+                holder.append(&group);
+            }
+            Ok(Err(e)) => holder.append(&ui::empty_state("dialog-warning-symbolic", "Nie mogę odczytać listy", &e)),
+            Err(_) => holder.append(&ui::empty_state("dialog-warning-symbolic", "Nie mogę odczytać listy", "")),
         }
     });
 }
 
-fn terminal_program(win: &Rc<Win>, rec: Record) {
-    let text = if rec.commands.is_empty() { "Ten program nie ma okna.".to_string() } else { format!("Uruchom go w terminalu: {}", rec.commands) };
-    let dialog = adw::AlertDialog::new(Some(&rec.name), Some(&text));
-    dialog.add_responses(&[("remove", "Odinstaluj…"), ("ok", "OK")]);
+fn record_row(win: &Rc<Win>, rec: Record) -> gtk::Box {
+    let icon = app_icon(None, 36);
+    let app = rec.desktop.as_deref().and_then(gio_app);
+    if let Some(i) = app.as_ref().and_then(|a| a.icon()) {
+        icon.set_from_gicon(&i);
+    } else if rec.desktop.is_none() {
+        icon.set_icon_name(Some("utilities-terminal"));
+    }
+    let mut about = rec.kind.label().to_string();
+    if rec.desktop.is_none() && !rec.commands.is_empty() {
+        about = format!("{about} · w terminalu: {}", rec.commands);
+    }
+    let remove = ui::button("Odinstaluj", Button::Danger);
+    remove.add_css_class("small");
+    let row = ui::item(Some(icon.upcast_ref()), &rec.name, &about, Some(remove.upcast_ref()));
     let w = win.clone();
-    dialog.connect_response(Some("remove"), move |_, _| ask_remove(&w, rec.clone()));
-    dialog.present(Some(&win.window));
+    remove.connect_clicked(move |_| ask_remove(&w, rec.clone()));
+    row
 }
 
 fn ask_remove(win: &Rc<Win>, rec: Record) {
@@ -624,15 +745,19 @@ fn ask_remove(win: &Rc<Win>, rec: Record) {
         return;
     }
     let text = if rec.kind == Kind::Windows { "Otworzy się Bottles: usuń tam program." } else { "Program zostanie usunięty. Jego pliki w katalogu domowym zostaną." };
-    let dialog = adw::AlertDialog::new(Some(&format!("Odinstalować {}?", rec.name)), Some(text));
-    dialog.add_responses(&[("no", "Anuluj"), ("yes", "Odinstaluj")]);
-    dialog.set_response_appearance("yes", adw::ResponseAppearance::Destructive);
+    let dialog = AlertDialog::builder().heading(format!("Odinstalować {}?", rec.name)).body(text).build();
+    dialog.add_response("no", "Anuluj");
+    dialog.add_response("yes", "Odinstaluj");
+    dialog.set_response_appearance("yes", ResponseAppearance::Destructive);
     let w = win.clone();
-    dialog.connect_response(Some("yes"), move |_, _| {
+    dialog.connect_response(None, move |_, response| {
+        if response != "yes" {
+            return;
+        }
         let name = rec.name.clone();
-        run_lpm(&w, ops::remove(&rec), move |win, _, _, kept| {
+        run_lpm(&w, ops::remove(&rec), &format!("Usuwam {name}"), None, move |win, _, _, kept| {
             let text = if kept { "Dokończ usuwanie w Bottles.".to_string() } else { format!("{name} został usunięty.") };
-            finished_page(win, "Gotowe!", &text, None);
+            finished_page(win, "Gotowe", &text, None, None);
         });
     });
     dialog.present(Some(&win.window));

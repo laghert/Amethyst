@@ -1,15 +1,15 @@
-.crystal-title { font-size: 28px; font-weight: 800; letter-spacing: -0.4px; }
-list.boxed-list, list.boxed-list > row:only-child { border-radius: 14px; }
-.crystal-drop { padding: 26px; border-radius: 22px; border: 2px dashed alpha(currentColor, 0.22); }
-.crystal-drop:drop(active) { border-color: @accent_bg_color; background: alpha(@accent_bg_color, 0.14); box-shadow: none; }
-.crystal-danger { padding: 14px 16px; border-radius: 14px; background: alpha(@error_bg_color, 0.16); }
-progressbar.crystal-progress > trough, progressbar.crystal-progress > trough > progress { min-height: 8px; border-radius: 99px; }
-.am-app { padding: 8px 4px; border-radius: 14px; }
-.am-hero { border-radius: 14px; border: 1px solid alpha(currentColor, 0.08); padding: 24px 16px;
-  background: radial-gradient(circle at 50% 30%, rgba(242, 87, 207, 0.22), transparent 55%); }
-.am-badge { min-width: 40px; min-height: 40px; border-radius: 99px; color: #ffffff; background: #2ea86a; }
-.am-badge.warn { background: #c9701c; }
-.am-target { padding: 14px; border-radius: 22px; border: 2px dashed @accent_bg_color; background: alpha(@accent_bg_color, 0.12); }
-.am-target:drop(active) { background: alpha(@accent_bg_color, 0.3); box-shadow: none; }
-.am-arrow { font-size: 34px; color: #f257cf; }
-.am-drop { padding: 16px; }
+/* Tylko układ tego okna; kolory i kształty daje Calcite. */
+.am-body { padding: 8px 28px 16px 28px; }
+.am-drop { border-radius: 14px; padding: 16px; }
+.am-drop:drop(active), .am-drop.hover { background: alpha(@accent_color, 0.10); }
+.am-chip { font-size: 11px; border-radius: 999px; padding: 2px 10px; border: 1px solid alpha(currentColor, 0.12); }
+.am-badge { min-width: 30px; min-height: 30px; border-radius: 999px; color: #ffffff; background: linear-gradient(to bottom, #4fd08a, #1f9d5c); }
+.am-warn { min-width: 84px; min-height: 84px; border-radius: 999px; color: #ff9f43; background: rgba(255, 159, 67, 0.14); }
+.am-slot { padding: 8px 12px; border-radius: 22px; border: 2px solid transparent; transition: background-color 160ms ease-out, transform 200ms ease-out; }
+.am-target:drop(active) { background: rgba(74, 151, 238, 0.14); border-color: rgba(74, 151, 238, 0.55); transform: scale(1.06); }
+.am-source.dragging { opacity: 0.25; }
+.am-arrow { opacity: 0.2; animation: am-flow 1.5s infinite; }
+.am-arrow.second { animation-delay: 0.18s; }
+.am-arrow.third { animation-delay: 0.36s; }
+@keyframes am-flow { 30% { opacity: 0.95; } }
+.am-log { font-family: monospace; font-size: 11px; }
