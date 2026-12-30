@@ -304,7 +304,7 @@ fn offer(win: &Rc<Win>, kind: Kind, source: String, plan: ops::Plan) {
         let b = ui::column(10);
         b.add_css_class("am-slot");
         b.set_size_request(150, -1);
-        image.set_size_request(128, 108);
+        image.set_size_request(128, 128);
         b.append(image);
         let l = gtk::Label::builder().label(text).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(16).css_classes(["cl-name"]).build();
         b.append(&l);
